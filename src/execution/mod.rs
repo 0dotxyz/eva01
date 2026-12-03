@@ -92,12 +92,16 @@ pub trait LiquidationStrategy {
 #[allow(clippy::large_enum_variant)]
 pub enum Sandwich {
     Plan(ExecutionPlan),
-    /// No sandwich: the wallet-funded plan is next. `no_route` when the venues answered and no
-    /// route pays or fits, as opposed to a venue's failure, which a retry may not meet.
+    /// No sandwich, by the swap venues' answer: the wallet-funded plan is next. `no_route` when
+    /// they answered and no route pays or fits, as opposed to a venue's failure, which a retry may
+    /// not meet. A sandwich that failed apart from the venues is an error instead.
     Unavailable {
         no_route: bool,
     },
     /// The sandwich was built but its simulation failed. With newer prices than the chain holds,
     /// pushing them may make it land.
     Rejected,
+    /// The venues answered, but every route was too large for the transaction. With the
+    /// refreshes moved out of the liquidation, one may fit next time.
+    TooLarge,
 }

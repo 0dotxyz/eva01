@@ -18,11 +18,11 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anchor_lang::AccountSerialize;
@@ -98,6 +98,8 @@ struct HermesPrice {
 #[derive(Deserialize, Default)]
 struct Metadata {
     prev_publish_time: Option<i64>,
+    /// The Pyth slot the price was published in.
+    slot: Option<u64>,
 }
 
 /// Why a stream ended.
@@ -125,6 +127,9 @@ pub struct HermesStream {
     /// The newest publish time applied per feed, so a price both connections deliver is applied
     /// (and its accounts re-evaluated) once.
     applied: Mutex<HashMap<[u8; 32], i64>>,
+    /// The newest publish second a HERMES_UPDATE line was logged for, so each second is logged
+    /// once, by the first connection to apply a price from it.
+    logged_second: AtomicI64,
 }
 
 impl HermesStream {
@@ -166,6 +171,7 @@ impl HermesStream {
             stop,
             feeds,
             applied: Mutex::new(HashMap::new()),
+            logged_second: AtomicI64::new(i64::MIN),
         })
     }
 
@@ -206,7 +212,7 @@ impl HermesStream {
         while !self.stop.load(Ordering::Relaxed) {
             let connected = Instant::now();
             let mut delivered = false;
-            match self.stream(&mut delivered) {
+            match self.stream(connection, &mut delivered) {
                 Err(StreamError::Rejected(status)) => {
                     // A key Hermes refuses won't start working on a retry; say so once and keep
                     // trying quietly, in case it is fixed without a restart.
@@ -236,7 +242,11 @@ impl HermesStream {
     }
 
     /// Streams until the connection ends; `delivered` is set once a price event was read.
-    fn stream(&self, delivered: &mut bool) -> std::result::Result<(), StreamError> {
+    fn stream(
+        &self,
+        connection: usize,
+        delivered: &mut bool,
+    ) -> std::result::Result<(), StreamError> {
         let ids: String = self
             .feeds
             .keys()
@@ -268,6 +278,7 @@ impl HermesStream {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
+            let received = SystemTime::now();
             let event: StreamEvent = match serde_json::from_str(data.trim()) {
                 Ok(event) => event,
                 Err(e) => {
@@ -283,10 +294,32 @@ impl HermesStream {
                     debug!("HermesStream: unreadable signed update ({e})");
                 }
             }
+            // The newest price this connection applied first, for when it arrived.
+            let mut first: Option<(i64, Option<u64>)> = None;
+            let mut applied_feeds = 0usize;
             for update in event.parsed {
-                if let Err(e) = self.apply(update) {
-                    warn!("HermesStream: {e}");
+                let published = (update.price.publish_time, update.metadata.slot);
+                match self.apply(update) {
+                    Ok(true) => {
+                        applied_feeds += 1;
+                        first = first.max(Some(published));
+                    }
+                    Ok(false) => {}
+                    Err(e) => warn!("HermesStream: {e}"),
                 }
+            }
+            let first_of_second = first.filter(|(publish_time, _)| {
+                self.logged_second
+                    .fetch_max(*publish_time, Ordering::Relaxed)
+                    < *publish_time
+            });
+            if let Some((publish_time, slot)) = first_of_second {
+                info!(
+                    "HERMES_UPDATE connection={connection} publish_time={publish_time} pyth_slot={} \
+                     received_ms_after_publish={} applied_feeds={applied_feeds}",
+                    slot.map_or_else(|| "-".to_string(), |slot| slot.to_string()),
+                    received_ms_after(received, publish_time)
+                );
             }
         }
         Err(anyhow!("Hermes closed the stream").into())
@@ -317,11 +350,11 @@ impl HermesStream {
         true
     }
 
-    /// Writes `update` over the feed's cached price, if it is newer.
-    fn apply(&self, update: ParsedUpdate) -> Result<()> {
+    /// Writes `update` over the feed's cached price, if it is newer. Whether it was written.
+    fn apply(&self, update: ParsedUpdate) -> Result<bool> {
         let feed_id = parse_feed_id(&update.id)?;
         let Some(oracle) = self.feeds.get(&feed_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut account = self.cache.oracles.try_get_account(oracle)?;
         let mut price_update =
@@ -330,7 +363,7 @@ impl HermesStream {
         if update.price.publish_time <= message.publish_time
             || !self.first_to_apply(feed_id, update.price.publish_time)
         {
-            return Ok(());
+            return Ok(false);
         }
         message.prev_publish_time = update
             .metadata
@@ -354,8 +387,19 @@ impl HermesStream {
                 account,
                 slot: 0,
             })
-            .map_err(|e| anyhow!("failed to publish the {oracle} price: {e}"))
+            .map_err(|e| anyhow!("failed to publish the {oracle} price: {e}"))?;
+        Ok(true)
     }
+}
+
+/// Milliseconds from the start of the second `publish_time` names to `received`; negative when the
+/// local clock runs behind.
+fn received_ms_after(received: SystemTime, publish_time: i64) -> i64 {
+    let received_ms = match received.duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_millis()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_millis()).unwrap_or(i64::MAX),
+    };
+    received_ms.saturating_sub(publish_time.saturating_mul(1000))
 }
 
 /// Every feed's update in an accumulator payload, under the payload's single VAA.
@@ -416,6 +460,7 @@ mod tests {
             ema_price: quote("1"),
             metadata: Metadata {
                 prev_publish_time: Some(publish_time - 1),
+                slot: Some(20),
             },
         }
     }
@@ -444,12 +489,13 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             feeds: HashMap::from([(feed, oracle)]),
             applied: Mutex::new(HashMap::new()),
+            logged_second: AtomicI64::new(i64::MIN),
         };
 
-        stream.apply(update(100, "9")).unwrap();
+        assert!(!stream.apply(update(100, "9")).unwrap());
         assert!(rx.try_recv().is_err(), "a price as old as the cached one");
 
-        stream.apply(update(101, "9")).unwrap();
+        assert!(stream.apply(update(101, "9")).unwrap());
         let written = rx.try_recv().unwrap();
         assert!(matches!(written.account_type, AccountType::HermesPrice));
         assert_eq!(written.address, oracle);
@@ -458,7 +504,7 @@ mod tests {
         assert_eq!(written.account.owner, pyth_solana_receiver_sdk::ID);
 
         // The other connection delivers the same price before the first one's is drained.
-        stream.apply(update(101, "9")).unwrap();
+        assert!(!stream.apply(update(101, "9")).unwrap());
         assert!(rx.try_recv().is_err(), "a price already applied");
     }
 
@@ -521,5 +567,13 @@ mod tests {
         assert_eq!(update.price.price, "8650000000");
         assert_eq!(update.price.publish_time, 1794317000);
         assert_eq!(update.metadata.prev_publish_time, Some(1794316999));
+        assert_eq!(update.metadata.slot, Some(1));
+    }
+
+    #[test]
+    fn receipt_is_measured_from_the_start_of_the_publish_second() {
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(received_ms_after(at(1_794_317_000_173), 1_794_317_000), 173);
+        assert_eq!(received_ms_after(at(1_794_316_999_950), 1_794_317_000), -50);
     }
 }
