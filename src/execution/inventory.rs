@@ -50,6 +50,31 @@ impl std::fmt::Display for SimulationRejected {
 
 impl std::error::Error for SimulationRejected {}
 
+/// The swap venues' answer when it held no usable route: a failure, or no route that pays or
+/// fits.
+#[derive(Debug)]
+struct VenueAnswer(anyhow::Error);
+
+impl std::fmt::Display for VenueAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for VenueAnswer {}
+
+/// Every route the venues answered with was too large for the transaction.
+#[derive(Debug)]
+struct RoutesTooLarge(String);
+
+impl std::fmt::Display for RoutesTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "every route is too large ({})", self.0)
+    }
+}
+
+impl std::error::Error for RoutesTooLarge {}
+
 /// The wallet holds the debt's token, but liquidations in flight have claimed all of it: free
 /// again once they settle, in seconds.
 #[derive(Debug)]
@@ -65,7 +90,9 @@ impl std::error::Error for WalletClaimed {}
 
 /// Whether the swap venues' answer was that no route pays or fits ("No route pays …", "No route
 /// fits …"), rather than a failure to answer. A venue that failed while the others answered short
-/// looks the same, so the executor holds long only once a retry finds no route again.
+/// looks the same, so the executor holds long only once a retry finds no route again. A single
+/// venue's misfit comes wrapped ("No aggregator returned a quote (Titan: No route fits …)") and
+/// is a venue failure.
 fn is_no_route(e: &anyhow::Error) -> bool {
     let outermost = e.to_string();
     outermost.starts_with("No route pays") || outermost.starts_with("No route fits")
@@ -208,13 +235,15 @@ impl InventoryStrategy {
                 self.slippage_bps,
             )
         };
-        let routes = self.tokio_rt.block_on(async {
-            let _permit = self.dex_gate.acquire().await?;
-            self.dex_client.build_swap_instructions(&request).await
-        })?;
+        let routes = self
+            .tokio_rt
+            .block_on(async {
+                let _permit = self.dex_gate.acquire().await?;
+                self.dex_client.build_swap_instructions(&request).await
+            })
+            .map_err(VenueAnswer)?;
         // Best first. The aggregators bound a route's accounts, not its bytes: one too large for
-        // the transaction gives way to the next. Every route too large is held briefly, like a
-        // venue failure: with the refreshes moved out of the liquidation it may fit next time.
+        // the transaction gives way to the next.
         let mut too_large = Vec::new();
         let mut built = None;
         for swap in &routes {
@@ -243,14 +272,13 @@ impl InventoryStrategy {
                 Err(e) => return Err(e),
             }
         }
-        let (tx, guaranteed) =
-            built.ok_or_else(|| anyhow!("every route is too large ({})", too_large.join("; ")))?;
+        let (tx, guaranteed) = built.ok_or_else(|| RoutesTooLarge(too_large.join("; ")))?;
         // Over RPC this is its only check: the executor sends it without preflight. A bundled one
         // isn't simulated at all: a bundle that fails doesn't land, and one behind a push relies
         // on prices the chain doesn't hold yet.
         if landing == Landing::Rpc {
             // Only a simulation that ran and failed rejects it; one that couldn't run (the RPC
-            // timing out) is a venue-side failure.
+            // timing out) is a failure apart from the venues.
             self.liquidator_account.simulate_tx(&tx).map_err(|e| {
                 if e.downcast_ref::<SimulationFailed>().is_some() {
                     anyhow::Error::from(SimulationRejected(e))
@@ -369,10 +397,15 @@ impl LiquidationStrategy for InventoryStrategy {
                 );
                 if e.downcast_ref::<SimulationRejected>().is_some() {
                     Ok(Sandwich::Rejected)
-                } else {
+                } else if e.downcast_ref::<RoutesTooLarge>().is_some() {
+                    Ok(Sandwich::TooLarge)
+                } else if e.downcast_ref::<VenueAnswer>().is_some() {
                     Ok(Sandwich::Unavailable {
                         no_route: is_no_route(&e),
                     })
+                } else {
+                    // Failed apart from the venues: building it, or a simulation that couldn't run.
+                    Err(e)
                 }
             }
         }
@@ -406,6 +439,15 @@ impl LiquidationStrategy for InventoryStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_venue_answer_keeps_its_no_route() {
+        let answer = |message: &str| anyhow::Error::from(VenueAnswer(anyhow!(message.to_string())));
+        assert!(is_no_route(&answer("No route pays 5 for at most 9")));
+        let misfit = answer("No aggregator returned a quote (Titan: No route fits (adds 54))");
+        assert!(misfit.downcast_ref::<VenueAnswer>().is_some());
+        assert!(!is_no_route(&misfit));
+    }
 
     #[test]
     fn only_a_venue_answer_of_no_route_counts_as_no_route() {

@@ -189,21 +189,37 @@ const SETTLE_MAX_WAIT: Duration = Duration::from_secs(3);
 /// Counts bundles built, to make each one's push, refresh and tip transactions unique.
 static NEXT_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How long an account is left alone after an attempt found no plan: no wallet repay and no
-/// sandwich (no route, no room, or a swap venue's error). In a burst the rebalancer stays out of
-/// the way, so the wallet won't be refilled for a while either; a retry costs a quote.
+/// How long an account is left alone after an attempt found no plan (no wallet repay and no
+/// sandwich) because no route was found again. In a
+/// burst the rebalancer stays out of the way, so the wallet won't be refilled for a while either;
+/// a retry costs a quote.
 const NO_PLAN_HOLD: Duration = Duration::from_secs(120);
 
-/// How long an account is left alone when no plan was found because a swap venue failed (a
-/// timeout, a rate limit), or the first time no route was found: the next attempt may meet it
-/// working.
+/// How long an account is left alone when no plan was found because its sandwich was rejected in
+/// simulation, too large or failed apart from the venues, or the first time a swap venue failed
+/// (a timeout, a rate limit, a route that misfits) or no route was found: the next attempt may
+/// meet it working.
 const VENUE_FAILURE_HOLD: Duration = Duration::from_secs(5);
 
+/// The longest a venue failure's hold grows to: short enough that an account still liquidatable
+/// in a burst, where a venue rate-limits for a while, is retried within it.
+const VENUE_FAILURE_MAX_HOLD: Duration = Duration::from_secs(20);
+
+/// A venue failure within this long of the account's last one is a repeat: its hold doubles, up
+/// to [`VENUE_FAILURE_MAX_HOLD`]. Longer than the longest hold, so attempts between holds keep the
+/// count.
+const VENUE_FAILURE_REPEAT_WINDOW: Duration = Duration::from_secs(300);
+
 /// No route found again within this long confirms it, and the account is held [`NO_PLAN_HOLD`].
-/// One found less than [`NO_ROUTE_SAME_INCIDENT`] after the first is the same moment's (two
-/// attempts on one account), not a confirmation.
 const NO_ROUTE_CONFIRM_WINDOW: Duration = Duration::from_secs(60);
-const NO_ROUTE_SAME_INCIDENT: Duration = Duration::from_secs(2);
+/// A no route or venue failure less than this long after the account's last one is the same
+/// moment's (two attempts on one account), not a repeat.
+const SAME_INCIDENT: Duration = Duration::from_secs(2);
+
+/// The venues answering for no account for this long, then for one, is a recovery when at least
+/// two accounts failed in between: those failures were the venues', not the accounts', and are
+/// forgotten with their holds.
+const VENUE_SILENCE: Duration = Duration::from_secs(10);
 
 /// How long an account is left alone after `end_liquidation` rejected the seizure as above the
 /// premium cap (6090). Sized on exactly the prices the program reads, a liquidation hits it only
@@ -403,11 +419,45 @@ pub struct Executor {
     recent_landings: Mutex<HashMap<Pubkey, Instant>>,
     /// When each account last found no route, held only briefly then.
     no_routes: Mutex<HashMap<Pubkey, Instant>>,
+    /// Each account's venue failures in a row, and when the venues last answered.
+    venue_failures: Mutex<VenueFailures>,
     /// Lands liquidations as Jito bundles, behind a price push when they need one; `None` when
     /// bundles (and so price pushes) are off.
     bundles: Option<BundleLanding>,
     /// The share of its pair's full profit a wallet-funded plan must earn more than to go first.
     wallet_min_profit_share: I80F48,
+}
+
+/// An account's venue failures in a row.
+#[derive(Clone, Copy)]
+struct VenueFailureCount {
+    /// Repeats after the first.
+    repeats: u32,
+    /// When the last one was counted.
+    counted_at: Instant,
+    /// Until when the last one held the account.
+    held_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct VenueFailures {
+    accounts: HashMap<Pubkey, VenueFailureCount>,
+    /// When the venues last answered for any account.
+    answered_at: Option<Instant>,
+}
+
+/// Why no sandwich went, for the hold it earns.
+#[derive(Clone, Copy)]
+enum NoSandwich {
+    /// The swap venues' answer held no usable route, and wasn't a "no route" answer.
+    VenueFailure,
+    /// The venues answered with no route that pays or fits.
+    NoRoute,
+    /// The venues answered with a route, but the sandwich was too large or rejected in
+    /// simulation.
+    Answered,
+    /// The sandwich failed apart from the venues: building it, or a simulation that couldn't run.
+    Unassembled,
 }
 
 impl Executor {
@@ -425,6 +475,7 @@ impl Executor {
             landed_slots: Mutex::new(HashMap::new()),
             recent_landings: Mutex::new(HashMap::new()),
             no_routes: Mutex::new(HashMap::new()),
+            venue_failures: Mutex::new(VenueFailures::default()),
             bundles,
             wallet_min_profit_share,
         }
@@ -656,6 +707,7 @@ impl Executor {
         // A sandwich funds itself from the seized collateral and touches no wallet inventory.
         match strategy.assemble_sandwich(&intent.for_sandwich(), Landing::Rpc) {
             Ok(Sandwich::Plan(ExecutionPlan { tx, .. })) => {
+                self.venues_answered(&liquidatee);
                 // Simulated while it was built: no second check on the way out.
                 // It claims no wallet tokens, so nothing waits for the balances to be re-read.
                 info!(
@@ -669,6 +721,7 @@ impl Executor {
                 result
             }
             no_sandwich => {
+                self.note_venue_answer(&liquidatee, &no_sandwich);
                 // What the wallet funds is better than nothing when no sandwich can go.
                 if let Some(plan) = self.partial_wallet_plan(strategy, intent, Landing::Rpc) {
                     return self.land_wallet_plan(
@@ -713,8 +766,8 @@ impl Executor {
         Some(plan)
     }
 
-    /// Neither plan: the wallet funds too little and no sandwich fits (`sandwich_error`, when it
-    /// failed outright). The account is held, unless the wallet's tokens are only claimed by
+    /// Neither plan: the wallet funds too little and no sandwich fits (`no_sandwich`, an error when
+    /// it failed outright). The account is held, unless the wallet's tokens are only claimed by
     /// liquidations in flight.
     fn no_plan(
         &self,
@@ -724,25 +777,173 @@ impl Executor {
         no_sandwich: Result<Sandwich>,
     ) -> Result<()> {
         let short = &wallet_short.reason;
-        // Only a sandwich the venues have no route for is held long.
-        let (e, hold) = match no_sandwich {
+        // A sandwich the venues have no route for is held long; one they fail on, longer each
+        // time; any other briefly, as the next attempt may build it.
+        let (e, kind) = match no_sandwich {
             Err(e) => (
                 anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and the sandwich failed: {e}"),
-                VENUE_FAILURE_HOLD,
+                NoSandwich::Unassembled,
             ),
             Ok(Sandwich::Unavailable { no_route: true }) => (
                 anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and no sandwich route pays or fits"),
-                self.no_route_hold(liquidatee),
+                NoSandwich::NoRoute,
             ),
-            Ok(_) => (
-                anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and the sandwich can't go (venue failure or rejected)"),
-                VENUE_FAILURE_HOLD,
+            Ok(Sandwich::Rejected) => (
+                anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and the sandwich was rejected in simulation"),
+                NoSandwich::Answered,
+            ),
+            Ok(Sandwich::TooLarge) => (
+                anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and every sandwich route is too large"),
+                NoSandwich::Answered,
+            ),
+            Ok(Sandwich::Unavailable { no_route: false }) => (
+                anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and the sandwich can't go (venue failure)"),
+                NoSandwich::VenueFailure,
+            ),
+            Ok(Sandwich::Plan(_)) => (
+                anyhow!("no plan for {liquidatee} (debt {liab_mint}): {short}, and the sandwich built was not taken"),
+                NoSandwich::Answered,
             ),
         };
+        if matches!(kind, NoSandwich::Answered | NoSandwich::NoRoute) {
+            self.venues_answered(liquidatee);
+        }
+        // Tokens only claimed by liquidations in flight are free again in seconds: no hold, and
+        // nothing counted towards one.
         if !wallet_short.claimed {
-            self.hold(liquidatee, hold, &format!("{e}"));
+            let hold = match kind {
+                NoSandwich::VenueFailure => self.venue_failure_hold(liquidatee),
+                NoSandwich::NoRoute => self.no_route_hold(liquidatee),
+                NoSandwich::Answered | NoSandwich::Unassembled => VENUE_FAILURE_HOLD,
+            };
+            let until = self.hold(liquidatee, hold, &format!("{e}"));
+            if matches!(kind, NoSandwich::VenueFailure) {
+                self.note_venue_failure_hold(liquidatee, until);
+            }
         }
         Err(e)
+    }
+
+    /// Forgets `liquidatee`'s venue failures once it landed.
+    fn forget_venue_failures(&self, liquidatee: &Pubkey) {
+        self.venue_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accounts
+            .remove(liquidatee);
+    }
+
+    /// The venues answered for `liquidatee`: its venue failures, and the hold they set, are over.
+    /// After [`VENUE_SILENCE`] the venues answered for no account while several failed, those
+    /// failures were the venues': they are forgotten, and the holds they set lifted.
+    fn venues_answered(&self, liquidatee: &Pubkey) {
+        let now = Instant::now();
+        let lifted: Vec<(Pubkey, Instant)> = {
+            let mut failures = self
+                .venue_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let own = failures.accounts.remove(liquidatee);
+            // The venues answer for the account: its own venue-failure hold is over too.
+            let mut lifted: Vec<(Pubkey, Instant)> = own
+                .and_then(|count| count.held_until)
+                .map(|until| (*liquidatee, until))
+                .into_iter()
+                .collect();
+            let last_answer = failures.answered_at.replace(now);
+            let silence =
+                last_answer.is_none_or(|at| now.saturating_duration_since(at) >= VENUE_SILENCE);
+            let in_silence =
+                |count: &VenueFailureCount| last_answer.is_none_or(|at| count.counted_at > at);
+            // An outage fails many accounts; one account failing alone is its own failure.
+            let failed_in_silence = failures.accounts.values().filter(|c| in_silence(c)).count()
+                + usize::from(own.is_some_and(|count| in_silence(&count)));
+            if silence && failed_in_silence >= 2 {
+                failures.accounts.retain(|account, count| {
+                    let counted_in_silence = in_silence(count);
+                    if counted_in_silence {
+                        lifted.extend(count.held_until.map(|until| (*account, until)));
+                    }
+                    !counted_in_silence
+                });
+            }
+            lifted
+        };
+        if lifted.is_empty() {
+            return;
+        }
+        let mut backoffs = self.backoffs.lock().unwrap_or_else(|e| e.into_inner());
+        for (account, until) in lifted {
+            if backoffs.get(&account) == Some(&until) {
+                backoffs.remove(&account);
+            }
+        }
+    }
+
+    /// Records that the venues answered for `liquidatee` when the sandwich didn't go but they did
+    /// answer (no route, or a route rejected or too large), before a partial wallet plan may go
+    /// instead and skip [`Self::no_plan`].
+    fn note_venue_answer(&self, liquidatee: &Pubkey, no_sandwich: &Result<Sandwich>) {
+        if matches!(
+            no_sandwich,
+            Ok(Sandwich::Rejected | Sandwich::TooLarge | Sandwich::Unavailable { no_route: true })
+        ) {
+            self.venues_answered(liquidatee);
+        }
+    }
+
+    /// The hold for an account whose sandwich a venue failed: [`VENUE_FAILURE_HOLD`],
+    /// doubled for each repeat, up to [`VENUE_FAILURE_MAX_HOLD`]. A failure that persists (routes over the
+    /// liquidation's account limit or calling a program it can't, a rate limit) otherwise costs
+    /// a quote every few seconds.
+    fn venue_failure_hold(&self, liquidatee: &Pubkey) -> Duration {
+        let now = Instant::now();
+        let mut failures = self
+            .venue_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        failures.accounts.retain(|_, count| {
+            now.saturating_duration_since(count.counted_at) < VENUE_FAILURE_REPEAT_WINDOW
+        });
+        let repeats = match failures.accounts.get_mut(liquidatee) {
+            // Another attempt on the account at the same moment met the same venue answers.
+            Some(count) if now.saturating_duration_since(count.counted_at) < SAME_INCIDENT => {
+                count.repeats
+            }
+            Some(count) => {
+                count.repeats = count.repeats.saturating_add(1);
+                count.counted_at = now;
+                count.repeats
+            }
+            None => {
+                failures.accounts.insert(
+                    *liquidatee,
+                    VenueFailureCount {
+                        repeats: 0,
+                        counted_at: now,
+                        held_until: None,
+                    },
+                );
+                0
+            }
+        };
+        VENUE_FAILURE_HOLD
+            .saturating_mul(1u32.checked_shl(repeats).unwrap_or(u32::MAX))
+            .min(VENUE_FAILURE_MAX_HOLD)
+    }
+
+    /// Records the hold `liquidatee`'s venue failure set, for a recovery to lift.
+    fn note_venue_failure_hold(&self, liquidatee: &Pubkey, until: Instant) {
+        if let Some(count) = self
+            .venue_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accounts
+            .get_mut(liquidatee)
+        {
+            // Two attempts at once may record theirs in either order: the later end is the hold.
+            count.held_until = count.held_until.max(Some(until));
+        }
     }
 
     /// The hold for an account that found no route: brief the first time, as a venue that failed
@@ -754,7 +955,7 @@ impl Executor {
         match no_routes.get(liquidatee).copied() {
             // Another attempt on the account at the same moment saw the same venue answers: that
             // isn't a retry confirming it.
-            Some(first) if now.saturating_duration_since(first) < NO_ROUTE_SAME_INCIDENT => {
+            Some(first) if now.saturating_duration_since(first) < SAME_INCIDENT => {
                 VENUE_FAILURE_HOLD
             }
             Some(_) => {
@@ -975,17 +1176,21 @@ impl Executor {
             Err(short) => short,
         };
         match strategy.assemble_sandwich(&intent.for_sandwich(), landing) {
-            Ok(Sandwich::Plan(plan)) => self.land_bundle(
-                strategy,
-                bundles,
-                intent,
-                push.as_ref(),
-                refresh_tx,
-                plan,
-                "sandwich",
-                send,
-            ),
+            Ok(Sandwich::Plan(plan)) => {
+                self.venues_answered(&intent.liquidatee_account.address);
+                self.land_bundle(
+                    strategy,
+                    bundles,
+                    intent,
+                    push.as_ref(),
+                    refresh_tx,
+                    plan,
+                    "sandwich",
+                    send,
+                )
+            }
             no_sandwich => {
+                self.note_venue_answer(&intent.liquidatee_account.address, &no_sandwich);
                 // What the wallet funds is better than nothing when no sandwich can go.
                 if let Some(plan) = self.partial_wallet_plan(strategy, intent, landing) {
                     return self.land_bundle(
@@ -1143,7 +1348,7 @@ impl Executor {
                     && is_premium_cap_failure(&e.to_string())
                     && !self.landed_lately(&liquidatee) =>
             {
-                self.hold(&liquidatee, PREMIUM_CAP_HOLD, "premium cap")
+                self.hold(&liquidatee, PREMIUM_CAP_HOLD, "premium cap");
             }
             Err(_) => {}
         }
@@ -1570,7 +1775,9 @@ impl Executor {
     fn note_result(&self, liquidatee: &Pubkey, result: &Result<()>) {
         match result {
             Ok(()) => self.clear_target_backoff(liquidatee),
-            Err(_) => self.hold(liquidatee, RPC_FAILURE_HOLD, "RPC failure"),
+            Err(_) => {
+                self.hold(liquidatee, RPC_FAILURE_HOLD, "RPC failure");
+            }
         }
     }
 
@@ -1591,13 +1798,15 @@ impl Executor {
     }
 
     /// Leaves `target` alone for `hold`, or longer when a longer hold is already set (two
-    /// attempts on one account may both set one).
-    fn hold(&self, target: &Pubkey, hold: Duration, why: &str) {
+    /// attempts on one account may both set one). Returns when this hold ends, even when a longer
+    /// one is kept.
+    fn hold(&self, target: &Pubkey, hold: Duration, why: &str) -> Instant {
         let mut guard = self.backoffs.lock().unwrap_or_else(|e| e.into_inner());
         let until = Instant::now() + hold;
         let held = guard.entry(*target).or_insert(until);
         *held = (*held).max(until);
         debug!("Holding {target} for {}s ({why})", hold.as_secs());
+        until
     }
 
     /// Whether an attempt on `target` landed in the last [`LANDED_LATELY`].
@@ -1611,12 +1820,13 @@ impl Executor {
         landings.contains_key(target)
     }
 
-    /// Clears a target's hold once it lands.
+    /// Clears a target's hold, and its count of venue failures, once it lands.
     fn clear_target_backoff(&self, target: &Pubkey) {
         self.backoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(target);
+        self.forget_venue_failures(target);
     }
 
     /// Sends the liquidation over RPC and waits for it to confirm or fail.
@@ -1865,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn holds_are_fixed_and_only_for_failures_that_would_repeat() {
+    fn holds_are_only_for_failures_that_would_repeat() {
         let executor = executor();
         let account = Pubkey::new_unique();
 
@@ -1894,7 +2104,7 @@ mod tests {
             .lock()
             .unwrap()
             .get_mut(&account)
-            .unwrap() -= NO_ROUTE_SAME_INCIDENT;
+            .unwrap() -= SAME_INCIDENT;
         assert!(executor
             .no_plan(&account, Pubkey::new_unique(), &short(false), no_route())
             .is_err());
@@ -1903,9 +2113,9 @@ mod tests {
 
         // A venue that failed may answer next time: held briefly.
         let flaky = Pubkey::new_unique();
-        let failed = Ok(Sandwich::Unavailable { no_route: false });
+        let failed = || Ok(Sandwich::Unavailable { no_route: false });
         assert!(executor
-            .no_plan(&flaky, Pubkey::new_unique(), &short(false), failed)
+            .no_plan(&flaky, Pubkey::new_unique(), &short(false), failed())
             .is_err());
         assert!(held_for(&flaky) <= VENUE_FAILURE_HOLD);
 
@@ -1924,6 +2134,251 @@ mod tests {
         executor.note_result(&account, &Err(anyhow!("custom program error: 0x17ca")));
         let until = executor.backoffs.lock().unwrap()[&account];
         assert!(until.saturating_duration_since(Instant::now()) <= RPC_FAILURE_HOLD);
+    }
+
+    #[test]
+    fn repeated_venue_failures_hold_longer_until_a_landing() {
+        let executor = executor();
+        let account = Pubkey::new_unique();
+        let no_plan = |claimed: bool, sandwich: Sandwich| {
+            let short = WalletShort {
+                reason: "short".to_string(),
+                claimed,
+            };
+            assert!(executor
+                .no_plan(&account, Pubkey::new_unique(), &short, Ok(sandwich))
+                .is_err());
+        };
+        let fail = || no_plan(false, Sandwich::Unavailable { no_route: false });
+        let set_hold = || {
+            executor.backoffs.lock().unwrap()[&account].saturating_duration_since(Instant::now())
+        };
+        // Moves the account's last counted failure `ago` into the past and lifts its hold.
+        let age = |ago: Duration| {
+            executor.backoffs.lock().unwrap().remove(&account);
+            if let Some(count) = executor
+                .venue_failures
+                .lock()
+                .unwrap()
+                .accounts
+                .get_mut(&account)
+            {
+                count.counted_at = count
+                    .counted_at
+                    .checked_sub(ago)
+                    .expect("a monotonic clock older than the age");
+            }
+        };
+        let held_about = |secs: u64| {
+            let held = set_hold();
+            assert!(
+                held > Duration::from_secs(secs - 1) && held <= Duration::from_secs(secs),
+                "{held:?} vs {secs}s"
+            );
+        };
+
+        fail();
+        held_about(5);
+        // A second attempt at the same moment is the same failure.
+        fail();
+        held_about(5);
+        // Each repeat doubles the hold, up to the no-plan hold.
+        for secs in [10, 20, 20, 20] {
+            age(SAME_INCIDENT);
+            fail();
+            held_about(secs);
+        }
+
+        // A landing starts the count over.
+        executor.note_result(&account, &Ok(()));
+        fail();
+        held_about(5);
+
+        // So does a sandwich built, which shows the venues answer.
+        age(SAME_INCIDENT);
+        fail();
+        held_about(10);
+        executor.venues_answered(&account);
+        age(SAME_INCIDENT);
+        fail();
+        held_about(5);
+
+        // A count left alone past the window is forgotten.
+        age(VENUE_FAILURE_REPEAT_WINDOW);
+        fail();
+        held_about(5);
+
+        // Failures while the wallet's tokens are only claimed set no hold and aren't counted.
+        for _ in 0..3 {
+            age(SAME_INCIDENT);
+            no_plan(true, Sandwich::Unavailable { no_route: false });
+            assert!(!executor.backoffs.lock().unwrap().contains_key(&account));
+        }
+        age(SAME_INCIDENT);
+        fail();
+        held_about(10);
+
+        // A rejected or too large sandwich, which the venues answered, holds briefly and starts
+        // the count over.
+        let answers: [(fn() -> Sandwich, u64); 2] =
+            [(|| Sandwich::Rejected, 20), (|| Sandwich::TooLarge, 10)];
+        for (answered, counted) in answers {
+            age(SAME_INCIDENT);
+            fail();
+            held_about(counted);
+            age(SAME_INCIDENT);
+            no_plan(false, answered());
+            held_about(5);
+            age(SAME_INCIDENT);
+            fail();
+            held_about(5);
+        }
+
+        // The venues answering forgets the count even while the wallet's tokens are claimed.
+        age(SAME_INCIDENT);
+        fail();
+        held_about(10);
+        age(SAME_INCIDENT);
+        no_plan(true, Sandwich::TooLarge);
+        assert!(!executor.backoffs.lock().unwrap().contains_key(&account));
+        age(SAME_INCIDENT);
+        fail();
+        held_about(5);
+
+        // So does a "no route" answer.
+        age(SAME_INCIDENT);
+        fail();
+        held_about(10);
+        age(SAME_INCIDENT);
+        no_plan(false, Sandwich::Unavailable { no_route: true });
+        held_about(5);
+        executor.no_routes.lock().unwrap().clear();
+        age(SAME_INCIDENT);
+        fail();
+        held_about(5);
+
+        // A sandwich that failed apart from the venues holds briefly and leaves the count alone.
+        age(SAME_INCIDENT);
+        fail();
+        held_about(10);
+        age(SAME_INCIDENT);
+        assert!(executor
+            .no_plan(
+                &account,
+                Pubkey::new_unique(),
+                &WalletShort {
+                    reason: "short".to_string(),
+                    claimed: false,
+                },
+                Err(anyhow!("bank missing")),
+            )
+            .is_err());
+        held_about(5);
+        age(SAME_INCIDENT);
+        fail();
+        held_about(20);
+    }
+
+    #[test]
+    fn venues_answering_after_a_silence_lifts_the_holds_their_failures_set() {
+        let executor = executor();
+        let short = WalletShort {
+            reason: "short".to_string(),
+            claimed: false,
+        };
+        let fail = |account: &Pubkey| {
+            assert!(executor
+                .no_plan(
+                    account,
+                    Pubkey::new_unique(),
+                    &short,
+                    Ok(Sandwich::Unavailable { no_route: false }),
+                )
+                .is_err());
+        };
+        // Moves every recorded instant `ago` into the past, holds kept as they are.
+        let age = |ago: Duration| {
+            let mut failures = executor.venue_failures.lock().unwrap();
+            let back = |at: Instant| {
+                at.checked_sub(ago)
+                    .expect("a monotonic clock older than the age")
+            };
+            failures.answered_at = failures.answered_at.map(back);
+            for count in failures.accounts.values_mut() {
+                count.counted_at = back(count.counted_at);
+            }
+        };
+        let repeats = |account: &Pubkey| {
+            executor
+                .venue_failures
+                .lock()
+                .unwrap()
+                .accounts
+                .get(account)
+                .map(|count| count.repeats)
+        };
+        let (stuck, outage, other) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+
+        // The venues answer for one account, then fail for another while still answering
+        // elsewhere: its failures are its own and keep their count and hold.
+        executor.venues_answered(&other);
+        fail(&stuck);
+        age(SAME_INCIDENT);
+        fail(&stuck);
+        assert_eq!(repeats(&stuck), Some(1));
+        executor.venues_answered(&other);
+        assert_eq!(repeats(&stuck), Some(1));
+        assert!(executor.is_backed_off(&stuck).unwrap());
+
+        // A quiet market: one account fails alone, and another's answer much later is no
+        // recovery for it.
+        age(VENUE_SILENCE);
+        let lone = Pubkey::new_unique();
+        fail(&lone);
+        age(VENUE_SILENCE);
+        executor.venues_answered(&other);
+        assert_eq!(repeats(&lone), Some(0));
+        assert!(executor.is_backed_off(&lone).unwrap());
+
+        // A silence: the venues fail two accounts and answer for none.
+        age(VENUE_SILENCE);
+        let outage2 = Pubkey::new_unique();
+        fail(&outage);
+        fail(&outage2);
+        age(SAME_INCIDENT);
+        fail(&outage);
+        assert_eq!(repeats(&outage), Some(1));
+
+        // The venues answer again: the failures counted in the silence are forgotten and their
+        // holds lifted; one counted before it keeps its count and hold.
+        executor.venues_answered(&other);
+        assert_eq!(repeats(&outage), None);
+        assert_eq!(repeats(&outage2), None);
+        assert!(!executor.is_backed_off(&outage).unwrap());
+        assert!(!executor.is_backed_off(&outage2).unwrap());
+        assert_eq!(repeats(&stuck), Some(1));
+        assert!(executor.is_backed_off(&stuck).unwrap());
+
+        // An answer for an account lifts its own venue-failure hold, whatever the silence.
+        assert!(executor.is_backed_off(&lone).unwrap());
+        executor.venues_answered(&lone);
+        assert_eq!(repeats(&lone), None);
+        assert!(!executor.is_backed_off(&lone).unwrap());
+
+        // A longer hold set otherwise since a venue failure's isn't lifted with it.
+        age(VENUE_SILENCE);
+        fail(&outage);
+        fail(&outage2);
+        executor.hold(&outage, NO_PLAN_HOLD, "another reason");
+        age(VENUE_SILENCE);
+        executor.venues_answered(&other);
+        assert_eq!(repeats(&outage), None);
+        assert!(executor.is_backed_off(&outage).unwrap());
+        assert!(!executor.is_backed_off(&outage2).unwrap());
     }
 
     #[test]
