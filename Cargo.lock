@@ -2854,24 +2854,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jupiter-swap-api-client"
-version = "0.2.0"
-source = "git+https://github.com/IliaZyrin/jupiter-swap-api-client?rev=fc3574e4f77c065b9a2cf9c4032972ce6e944f3e#fc3574e4f77c065b9a2cf9c4032972ce6e944f3e"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "reqwest",
- "rust_decimal",
- "serde",
- "serde_json",
- "serde_qs",
- "solana-account-decoder-client-types",
- "solana-instruction",
- "solana-pubkey 4.2.0",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "juplend-mocks"
 version = "0.1.0"
 source = "git+https://github.com/mrgnlabs/marginfi-v2?tag=mrgn-0.1.12-rc2#9fcb729ae3a6de67544fe6f8147da8d86bdf3692"
@@ -4697,17 +4679,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_qs"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd34f36fe4c5ba9654417139a9b3a20d2e1de6012ee678ad14d240c22c78d8d6"
-dependencies = [
- "percent-encoding",
- "serde",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5391,7 +5362,7 @@ dependencies = [
 [[package]]
 name = "solana-dex-superagg"
 version = "2.0.0"
-source = "git+https://github.com/0dotxyz/solana-dex-superagg?rev=78623de74a049abfa5610141fbf29b849b20b56f#78623de74a049abfa5610141fbf29b849b20b56f"
+source = "git+https://github.com/0dotxyz/solana-dex-superagg?rev=50a83f808032c1018b7d770302604c5b45ec0760#50a83f808032c1018b7d770302604c5b45ec0760"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5399,7 +5370,6 @@ dependencies = [
  "bincode",
  "bytes",
  "futures-util",
- "jupiter-swap-api-client",
  "reqwest",
  "rmp-serde",
  "serde",
