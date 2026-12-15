@@ -882,7 +882,7 @@ impl Liquidator {
                 sender: config
                     .helius_sender
                     .as_ref()
-                    .map(|sender| HeliusSender::new(sender.url.clone(), sender.api_key.clone())),
+                    .map(|sender| HeliusSender::new(sender.url.clone(), &sender.api_key)),
             })
         } else {
             None

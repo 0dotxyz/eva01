@@ -685,7 +685,7 @@ mod tests {
         let push = pusher
             .push_transactions(&push_of(n), &[], Some(&tip), 7)
             .unwrap();
-        let sender = HeliusSender::new(None, std::env::var("HELIUS_SENDER_API_KEY").ok());
+        let sender = HeliusSender::new(None, &std::env::var("HELIUS_SENDER_API_KEY").unwrap());
         let sent_at = std::time::Instant::now();
         println!("answer {:?}", sender.send_bundle(&push.txs));
         let sigs: Vec<_> = push.txs.iter().map(|tx| tx.signatures[0]).collect();
