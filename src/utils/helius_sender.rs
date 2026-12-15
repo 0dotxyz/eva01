@@ -4,6 +4,10 @@
 //! across several block-building paths, Jito among them, paying their tips itself out of the one
 //! tip the bundle carries to a Sender tip account. It has no bundle status: whether a bundle
 //! landed is read from the chain, by its liquidation's signature.
+//!
+//! Sender sits behind Helius's Gatekeeper and needs a Helius project API key. Its bundle rate
+//! follows the project's Sender tips over the last 7 days (none under 3 SOL); a bundle over it is
+//! answered with HTTP 429, and Sender is then skipped for a while.
 
 use std::{
     collections::VecDeque,
@@ -30,7 +34,7 @@ use crate::transaction_limits::{
     v1_transaction, wire_bytes, MAX_SENDER_BUNDLE_TXS, MIN_PRIORITY_FEE_LAMPORTS, TIP_TX_CU_LIMIT,
 };
 
-const DEFAULT_ENDPOINT: &str = "https://sender.helius-rpc.com/fast";
+const DEFAULT_ENDPOINT: &str = "https://mainnet.helius-rpc.com/fast";
 
 /// Sender's tip accounts; a bundle must pay one of them at least [`MIN_TIP_LAMPORTS`].
 const TIP_ACCOUNTS: [&str; 10] = [
@@ -49,10 +53,16 @@ const TIP_ACCOUNTS: [&str; 10] = [
 /// The smallest tip Sender takes for a bundle: 0.001 SOL.
 pub const MIN_TIP_LAMPORTS: u64 = 1_000_000;
 
-/// Requests per second: 50 per key and region with an API key, 1 per IP and region without.
-const KEYED_REQUESTS: usize = 50;
-const KEYLESS_REQUESTS: usize = 1;
+/// Bundles per second at Sender's highest rate (10 SOL of tips over 7 days); a lower one is
+/// enforced by Sender's 429s.
+const MAX_REQUESTS: usize = 25;
 const RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// After a 429, Sender is skipped for its `Retry-After`, or for twice the last pause while it keeps
+/// refusing, up to [`MAX_REFUSAL_PAUSE`]: a project with no bundle rate gets nothing but 429s, and
+/// its rate is recomputed every 3 hours.
+const MIN_REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+const MAX_REFUSAL_PAUSE: Duration = Duration::from_secs(600);
 
 /// Sender answers in ~50–80 ms; one slower than this is no use inside the landing window, and the
 /// worker waits for the answer before watching the bundle.
@@ -82,7 +92,6 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 pub struct HeliusSender {
     http: Client,
     url: String,
-    capacity: usize,
     sent: Mutex<VecDeque<Instant>>,
     /// Shared with the ping, whose failures count too, so a dead Sender is skipped before
     /// liquidations pay its timeouts.
@@ -94,6 +103,9 @@ pub struct HeliusSender {
 struct Outage {
     failures: VecDeque<Instant>,
     down_until: Option<Instant>,
+    /// Until when Sender is skipped after refusing bundles over its rate (429), and that pause.
+    refused_until: Option<Instant>,
+    refusal_pause: Duration,
 }
 
 /// Sender's answer to `sendBundle`.
@@ -108,30 +120,14 @@ pub enum SenderSend {
 }
 
 impl HeliusSender {
-    /// `endpoint` defaults to Sender's global HTTPS endpoint.
-    pub fn new(endpoint: Option<String>, api_key: Option<String>) -> Self {
+    /// `endpoint` defaults to Sender's Gatekeeper endpoint; `api_key` is a Helius project key.
+    pub fn new(endpoint: Option<String>, api_key: &str) -> Self {
         let endpoint = endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
-        let capacity = if api_key.is_some() {
-            KEYED_REQUESTS
-        } else {
-            KEYLESS_REQUESTS
-        };
-        info!(
-            "Helius Sender: {capacity} bundle(s) per second ({})",
-            if api_key.is_some() {
-                "API key"
-            } else {
-                "no API key"
-            }
-        );
-        let url = match &api_key {
-            Some(key) => format!("{endpoint}?api-key={key}"),
-            None => endpoint.clone(),
-        };
+        let url = format!("{endpoint}?api-key={api_key}");
         // Over https, rustls negotiates HTTP/2, so concurrent sends share the one connection the
-        // ping keeps warm instead of each opening its own (a regional http:// URL stays HTTP/1.1). HTTP/2 keepalive pings find that connection dead
-        // within a few seconds (a timed-out request alone doesn't drop it), so the next send
-        // reconnects. Only the async builder exposes them.
+        // ping keeps warm instead of each opening its own. HTTP/2 keepalive pings find that
+        // connection dead within a few seconds (a timed-out request alone doesn't drop it), so the
+        // next send reconnects. Only the async builder exposes them.
         let http = reqwest::blocking::ClientBuilder::from(
             reqwest::Client::builder()
                 .use_rustls_tls()
@@ -150,18 +146,20 @@ impl HeliusSender {
         Self {
             http,
             url,
-            capacity,
-            sent: Mutex::new(VecDeque::with_capacity(capacity)),
+            sent: Mutex::new(VecDeque::with_capacity(MAX_REQUESTS)),
             outage,
         }
     }
 
-    /// Whether Sender is taken as down: several requests failed lately.
+    /// Whether Sender is taken as down: several requests failed lately, or it refuses bundles
+    /// over its rate.
     pub fn is_down(&self) -> bool {
+        let now = Instant::now();
         let outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
-        outage
-            .down_until
-            .is_some_and(|until| Instant::now() < until)
+        [outage.down_until, outage.refused_until]
+            .into_iter()
+            .flatten()
+            .any(|until| now < until)
     }
 
     fn note(&self, failed: bool) {
@@ -181,7 +179,7 @@ impl HeliusSender {
         {
             sent.pop_front();
         }
-        if sent.len() >= self.capacity {
+        if sent.len() >= MAX_REQUESTS {
             return false;
         }
         sent.push_back(now);
@@ -225,6 +223,19 @@ impl HeliusSender {
             }
         };
         let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.parse().ok())
+                .map(Duration::from_secs);
+            let pause = refuse_at(&self.outage, retry_after, Instant::now());
+            warn!(
+                "Helius Sender refuses bundles over the project's rate (HTTP 429); skipped for {}s",
+                pause.as_secs()
+            );
+            return SenderSend::Refused(format!("HTTP {status}"));
+        }
         // A gateway failing (502–504) counts toward an outage; a 500 (Sender's answer to a bad
         // bundle) or a 4xx is an answer and changes nothing; a 2xx clears it.
         // 503: unavailable, not forwarded.
@@ -267,6 +278,7 @@ fn note_at(outage: &Mutex<Outage>, failed: bool, now: Instant) {
     if !failed {
         outage.failures.clear();
         outage.down_until = None;
+        outage.refusal_pause = Duration::ZERO;
         return;
     }
     // Several requests failing together in one network hiccup count as one failure.
@@ -294,6 +306,22 @@ fn note_at(outage: &Mutex<Outage>, failed: bool, now: Instant) {
             OUTAGE_PAUSE.as_secs()
         );
     }
+}
+
+/// Skips Sender after a 429 for `retry_after`, or twice the last pause if longer, within the
+/// bounds; returns how long it is skipped. A 429 during a pause (a bundle sent before it) leaves
+/// the pause as is. A bundle Sender takes resets it ([`note_at`]).
+fn refuse_at(outage: &Mutex<Outage>, retry_after: Option<Duration>, now: Instant) -> Duration {
+    let mut outage = outage.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = outage.refused_until.filter(|until| now < *until) {
+        return until - now;
+    }
+    let pause = (outage.refusal_pause * 2)
+        .max(retry_after.unwrap_or_default())
+        .clamp(MIN_REFUSAL_PAUSE, MAX_REFUSAL_PAUSE);
+    outage.refusal_pause = pause;
+    outage.refused_until = Some(now + pause);
+    pause
 }
 
 /// `reqwest` errors name the URL, which carries the API key.
@@ -438,9 +466,42 @@ mod tests {
 
     #[test]
     fn the_rate_is_kept_without_waiting() {
-        let sender = HeliusSender::new(Some("http://127.0.0.1:1/fast".to_string()), None);
-        assert!(sender.try_admit());
-        assert!(!sender.try_admit(), "one a second without a key");
+        let sender = HeliusSender::new(Some("http://127.0.0.1:1/fast".to_string()), "key");
+        assert!((0..MAX_REQUESTS).all(|_| sender.try_admit()));
+        assert!(!sender.try_admit(), "over the highest rate");
+    }
+
+    #[test]
+    fn refusals_pause_sender_longer_until_it_takes_a_bundle() {
+        let outage = Mutex::new(Outage::default());
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        // Each 429 after the last pause ended, at `at`.
+        let mut at = start;
+        let mut refuse = |retry_after| {
+            let pause = refuse_at(&outage, retry_after, at);
+            at += pause;
+            pause
+        };
+        assert_eq!(refuse(Some(second)), second);
+        assert_eq!(refuse(Some(second)), 2 * second);
+        assert_eq!(refuse(None), 4 * second);
+        assert_eq!(
+            refuse(Some(30 * second)),
+            30 * second,
+            "Retry-After when longer"
+        );
+        for _ in 0..10 {
+            refuse(None);
+        }
+        assert_eq!(refuse(None), MAX_REFUSAL_PAUSE);
+        assert_eq!(
+            refuse_at(&outage, None, at - second),
+            second,
+            "a 429 during the pause leaves it"
+        );
+        note_at(&outage, false, at);
+        assert_eq!(refuse_at(&outage, Some(second), at), second, "taken: reset");
     }
 
     #[test]
@@ -473,8 +534,8 @@ mod tests {
         let message = "error sending request for url (https://x/fast?api-key=secret)";
         assert!(!strip_key(message).contains("secret"));
         assert_eq!(
-            ping_url("https://sender.helius-rpc.com/fast"),
-            "https://sender.helius-rpc.com/ping"
+            ping_url(DEFAULT_ENDPOINT),
+            "https://mainnet.helius-rpc.com/ping"
         );
     }
 

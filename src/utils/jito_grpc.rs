@@ -1230,7 +1230,7 @@ mod tests {
 
 /// Live: an unfunded throwaway payer's v1 bundle (a ~3 KB memo transaction and a tip) through
 /// gRPC, JSON-RPC and Sender; prints each answer and what the stream says. Nothing can land.
-/// `JITO_AUTH_KEYPAIR_PATH`.
+/// `JITO_AUTH_KEYPAIR_PATH`, `HELIUS_SENDER_API_KEY`.
 #[cfg(test)]
 #[test]
 #[ignore = "talks to Jito and Sender"]
@@ -1318,7 +1318,10 @@ fn a_large_v1_bundle_reaches_every_relay() {
         );
     }
 
-    let sender = helius_sender::HeliusSender::new(None, None);
+    let sender = helius_sender::HeliusSender::new(
+        None,
+        &std::env::var("HELIUS_SENDER_API_KEY").expect("HELIUS_SENDER_API_KEY"),
+    );
     let sender_bundle = vec![
         big(2),
         helius_sender::build_tip_transaction(&payer, blockhash, helius_sender::MIN_TIP_LAMPORTS)

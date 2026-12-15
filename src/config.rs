@@ -63,16 +63,16 @@ pub struct Eva01Config {
     pub jito_auth_keypair: Option<Vec<u8>>,
     /// The block engine's gRPC endpoint (`JITO_GRPC_URL`); `None` uses the global one.
     pub jito_grpc_url: Option<String>,
-    /// Helius Sender: bundles also go through it when `HELIUS_SENDER_API_KEY` or
-    /// `HELIUS_SENDER_URL` is set (keyless, one bundle a second).
+    /// Helius Sender: bundles also go through it when `HELIUS_SENDER_API_KEY` (a Helius project
+    /// key) is set.
     pub helius_sender: Option<HeliusSenderConfig>,
 }
 
 #[derive(Debug, Clone)]
 pub struct HeliusSenderConfig {
-    /// `None` uses Sender's global endpoint.
+    /// `None` uses Sender's Gatekeeper endpoint.
     pub url: Option<String>,
-    pub api_key: Option<String>,
+    pub api_key: String,
 }
 
 impl Eva01Config {
@@ -180,8 +180,11 @@ impl Eva01Config {
             non_empty("HELIUS_SENDER_URL"),
             non_empty("HELIUS_SENDER_API_KEY"),
         ) {
+            (url, Some(api_key)) => Some(HeliusSenderConfig { url, api_key }),
             (None, None) => None,
-            (url, api_key) => Some(HeliusSenderConfig { url, api_key }),
+            (Some(_), None) => {
+                anyhow::bail!("HELIUS_SENDER_URL is set without HELIUS_SENDER_API_KEY")
+            }
         };
 
         Ok(Eva01Config {
