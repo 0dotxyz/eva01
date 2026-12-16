@@ -66,6 +66,11 @@ pub struct Eva01Config {
     /// Helius Sender: bundles also go through it when `HELIUS_SENDER_API_KEY` (a Helius project
     /// key) is set.
     pub helius_sender: Option<HeliusSenderConfig>,
+    /// Bundles also go to Astralane's GBX, authenticated with a keypair made at startup (GBX takes
+    /// any); `GBX_ENABLED=false` turns it off.
+    pub gbx_enabled: bool,
+    /// GBX's gRPC endpoint (`GBX_GRPC_URL`); `None` uses Frankfurt's.
+    pub gbx_grpc_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +160,10 @@ impl Eva01Config {
         let pyth_hermes_url = std::env::var("PYTH_HERMES_URL")
             .unwrap_or_else(|_| crate::utils::pyth_cranker::DEFAULT_HERMES_URL.to_string());
 
-        let pyth_api_key = std::env::var("PYTH_API_KEY").ok();
+        let pyth_api_key = std::env::var("PYTH_API_KEY")
+            .ok()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
         let pyth_cranker_enabled =
             std::env::var("PYTH_CRANKER_ENABLED").is_ok_and(|value| value == "true");
 
@@ -176,6 +184,8 @@ impl Eva01Config {
             serde_json::from_str(&json).expect("Invalid JITO_AUTH_KEYPAIR JSON format")
         });
         let jito_grpc_url = non_empty("JITO_GRPC_URL");
+        let gbx_enabled = std::env::var("GBX_ENABLED").map_or(true, |v| v != "false");
+        let gbx_grpc_url = non_empty("GBX_GRPC_URL");
         let helius_sender = match (
             non_empty("HELIUS_SENDER_URL"),
             non_empty("HELIUS_SENDER_API_KEY"),
@@ -219,6 +229,8 @@ impl Eva01Config {
             jito_auth_keypair,
             jito_grpc_url,
             helius_sender,
+            gbx_enabled,
+            gbx_grpc_url,
         })
     }
 }
@@ -239,7 +251,10 @@ fn share_from_env(env_var: &str, default: f64) -> f64 {
     share
 }
 
-fn derive_rpc_url(yellowstone_endpoint: &str, yellowstone_x_token: Option<&str>) -> String {
+pub(crate) fn derive_rpc_url(
+    yellowstone_endpoint: &str,
+    yellowstone_x_token: Option<&str>,
+) -> String {
     let endpoint = yellowstone_endpoint.trim_end_matches('/');
     match yellowstone_x_token
         .map(str::trim)

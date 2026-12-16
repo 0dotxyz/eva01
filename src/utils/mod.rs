@@ -4,11 +4,14 @@ pub mod hermes_stream;
 pub mod integration_account_fetcher;
 pub mod jito;
 pub mod jito_grpc;
+pub mod lazer_stream;
 pub mod pyth_cranker;
+pub mod pyth_lazer;
 pub mod pyth_push;
 pub mod quick_rpc;
 pub mod rate_limiter;
 pub mod rent_sysvar;
+pub mod scope_config;
 
 /// A dropped stream (Geyser, Hermes) is reconnected after this, doubling per failed attempt up to
 /// [`MAX_RECONNECT_BACKOFF`].

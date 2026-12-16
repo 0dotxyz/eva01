@@ -4,6 +4,7 @@ pub mod blockhash;
 pub mod mints;
 mod oracles;
 pub mod pyth_prices;
+pub mod scope_prices;
 mod tokens;
 
 use std::{

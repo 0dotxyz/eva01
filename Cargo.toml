@@ -57,12 +57,15 @@ fixed-macro = "1.2.0"
 futures = "0.3.32"
 futures-sink = "0.3.32"
 indexmap = "2.13.0"
+libc = "0.2.190"
 log = "0.4.29"
 rayon = "1.11.0"
 reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls", "http2"] }
 rust_decimal = "1.42.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+native-tls = "0.2.14"
+tungstenite = "0.28"
 signal-hook = "0.4.3"
 tiny_http = "0.12.0"
 tokio = { version = "1.50.0", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

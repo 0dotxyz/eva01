@@ -18,9 +18,16 @@ use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 
 use crate::{
-    cache::Cache,
+    cache::{
+        scope_prices::{is_scope_prices, ScopeSource},
+        Cache,
+    },
     geyser::AccountType,
-    utils::{self, batch_get_multiple_accounts, BatchLoadingConfig},
+    utils::{
+        self, batch_get_multiple_accounts,
+        pyth_lazer::{LAZER_STORAGE, PRICES_MAPPINGS_AT},
+        BatchLoadingConfig,
+    },
     wrappers::marginfi_account::MarginfiAccountWrapper,
 };
 use anyhow::{anyhow, Result};
@@ -73,9 +80,50 @@ impl CacheLoader {
         self.load_banks(cache)?;
         self.load_mints(cache)?;
         self.load_oracles(cache)?;
+        // Without them eva only prices Scope entries as the chain holds them.
+        self.load_scope_sources(cache);
         self.load_tokens(cache)?;
 
         Ok(())
+    }
+
+    /// The Scope prices accounts banks read, with their mappings accounts and the entries banks
+    /// read. The mappings' contents, the TWAP accounts and the Lazer treasury are read by
+    /// `ScopeConfigFetcher` and kept current over Geyser.
+    fn load_scope_sources(&self, cache: &mut Cache) {
+        let mut by_prices: HashMap<Pubkey, Vec<u16>> = HashMap::new();
+        for (prices, entry) in cache.banks.get_scope_entries() {
+            by_prices.entry(prices).or_default().push(entry);
+        }
+        let mut sources = Vec::new();
+        for (prices, mut entries) in by_prices {
+            let mappings = cache
+                .oracles
+                .try_get_account(&prices)
+                .ok()
+                .filter(is_scope_prices)
+                .and_then(|account| {
+                    Some(Pubkey::new_from_array(
+                        account
+                            .data
+                            .get(PRICES_MAPPINGS_AT..PRICES_MAPPINGS_AT + 32)?
+                            .try_into()
+                            .ok()?,
+                    ))
+                });
+            let Some(mappings) = mappings else {
+                warn!("Scope prices {prices} isn't cached or isn't Scope's: not priced from Lazer");
+                continue;
+            };
+            entries.sort_unstable();
+            sources.push(ScopeSource {
+                prices,
+                mappings,
+                entries,
+            });
+        }
+        sources.sort_by_key(|source| source.prices);
+        cache.pyth_prices.scope.set_sources(sources);
     }
 
     fn load_marginfi_accounts(&self, cache: &mut Cache) -> anyhow::Result<()> {
@@ -220,7 +268,7 @@ impl CacheLoader {
             debug!("Loaded the Oracle {:?} .", oracle_address);
             cache
                 .pyth_prices
-                .record_onchain(*oracle_address, oracle_account);
+                .record_onchain(*oracle_address, oracle_account, 0);
             cache
                 .oracles
                 .try_insert(*oracle_address, oracle_account.clone())?;
@@ -414,6 +462,16 @@ pub fn get_accounts_to_track(cache: &Cache) -> Result<HashMap<Pubkey, AccountTyp
 
     for token in cache.mints.get_tokens() {
         accounts.insert(token, AccountType::Token);
+    }
+
+    // What decides the Scope entries eva refreshes from Lazer, and how.
+    for mappings in cache.pyth_prices.scope.mappings_accounts() {
+        accounts.entry(mappings).or_insert(AccountType::ScopeConfig);
+    }
+    if !cache.pyth_prices.scope.mappings_accounts().is_empty() {
+        accounts
+            .entry(LAZER_STORAGE)
+            .or_insert(AccountType::ScopeConfig);
     }
 
     Ok(accounts)

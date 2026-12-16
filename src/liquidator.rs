@@ -1,13 +1,14 @@
 use crate::{
     cache::{
-        pyth_prices::{price_update, Pricing, PushedPrices},
+        pyth_prices::{price_update, Pricing, PushFeed, PushedPrices},
+        scope_prices::{entry_bytes, entry_differs, is_scope_prices, price_gap},
         Cache,
     },
     clock_manager,
     config::Eva01Config,
     execution::{
         activity::LiquidationActivity,
-        executor::{pushable_feed, BundleLanding, Executor, LostRace},
+        executor::{pushable_feed, pushable_scope_entry, BundleLanding, Executor, LostRace},
         inventory::InventoryStrategy,
         queue::{ExecutionQueue, QueuedIntent},
         reservations::TokenReservations,
@@ -20,8 +21,9 @@ use crate::{
         self,
         helius_sender::HeliusSender,
         jito::{JitoClient, TipEstimator},
-        jito_grpc::{JitoGrpc, DEFAULT_GRPC_URL},
+        jito_grpc::{JitoGrpc, Relay, DEFAULT_GBX_URL, DEFAULT_GRPC_URL},
         log_genuine_error,
+        pyth_lazer::LAZER_STORAGE,
         pyth_push::{PythPusher, MAX_PUSHED_FEEDS},
         rate_limiter::RateLimiter,
     },
@@ -73,7 +75,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Max liquidations executed concurrently. Bounds in-flight RPC/simulation load while still
@@ -225,6 +227,22 @@ fn tag_premium(base_premium: I80F48, tagged_at: i64, now: i64) -> I80F48 {
 /// Below this margin on eva's prices, an account is also priced on the chain's, which can lag
 /// eva's by about a price update and still allow a liquidation eva's prices don't.
 const CHAIN_CHECK_MARGIN: f64 = 0.02;
+
+/// How much later than eva's clock a bundle sized now is assumed to land: what it sends is priced
+/// on that clock, so a price the program would find too old by then fails the sizing.
+const LANDING_MARGIN_S: i64 = 5;
+
+/// The clock the program is assumed to read `pricing`'s prices on: eva's for its own, the landing
+/// one for what a bundle sends.
+fn program_clock(clock: &Clock, pricing: Pricing) -> Clock {
+    match pricing {
+        Pricing::Newest => clock.clone(),
+        Pricing::Chain | Pricing::Pushed(_) => Clock {
+            unix_timestamp: clock.unix_timestamp.saturating_add(LANDING_MARGIN_S),
+            ..clock.clone()
+        },
+    }
+}
 
 /// A liquidation the chain's prices already allow goes behind a push only when the push lets it
 /// earn this much more: a push takes a bundle slot and can lose to the chain catching up.
@@ -594,25 +612,38 @@ fn fmt_usd(value: Option<f64>) -> String {
     value.map_or_else(|| "-".to_string(), |v| format!("{v:.4}"))
 }
 
-/// A bank's maintenance price over its equity price on one side.
-/// Of the oracles each paired with the account's health once only it is pushed, the ones that lower
+/// Of the feeds each paired with the account's health once only it is pushed, the ones that lower
 /// it most below `on_chain`, as many as one push carries.
-fn strongest_pushes(
-    on_chain: I80F48,
-    singles: impl Iterator<Item = (I80F48, Pubkey)>,
-) -> Vec<Pubkey> {
-    let mut lowering: Vec<(I80F48, Pubkey)> = singles.filter(|(h, _)| *h < on_chain).collect();
+fn strongest_pushes<F>(on_chain: I80F48, singles: impl Iterator<Item = (I80F48, F)>) -> Vec<F> {
+    let mut lowering: Vec<(I80F48, F)> = singles.filter(|(h, _)| *h < on_chain).collect();
     lowering.sort_by_key(|(h, _)| *h);
     lowering
         .into_iter()
         .take(MAX_PUSHED_FEEDS)
-        .map(|(_, oracle)| oracle)
+        .map(|(_, feed)| feed)
+        .collect()
+}
+
+/// The bytes of eva's cached `reads` entries.
+fn cached_entries(cache: &Cache, reads: &[(Pubkey, u16)]) -> Vec<Option<Vec<u8>>> {
+    if reads.is_empty() {
+        return Vec::new();
+    }
+    reads
+        .iter()
+        .map(|(prices, index)| {
+            cache
+                .oracles
+                .read(prices, |account| entry_bytes(account, *index))
+                .flatten()
+        })
         .collect()
 }
 
 /// The bank and oracle accounts behind `banks_and_oracles`, the oracles on `pricing`'s prices.
 fn program_accounts(
     cache: &Cache,
+    clock: &Clock,
     banks_and_oracles: &[Pubkey],
     pricing: Pricing,
 ) -> Result<Vec<Account>> {
@@ -622,8 +653,12 @@ fn program_accounts(
             if let Ok(wrapper) = cache.banks.try_get_bank(pk) {
                 return Ok(wrapper.account);
             }
-            let cached = cache.oracles.try_get_account(pk)?;
-            Ok(pricing.account(&cache.pyth_prices, pk, cached))
+            pricing.account(
+                &cache.pyth_prices,
+                pk,
+                || cache.oracles.try_get_account(pk),
+                clock,
+            )
         })
         .collect()
 }
@@ -865,6 +900,7 @@ impl Liquidator {
                     config.bundle_api_key.clone(),
                     match &config.jito_auth_keypair {
                         Some(keypair) => Some(JitoGrpc::new(
+                            Relay::Jito,
                             config
                                 .jito_grpc_url
                                 .clone()
@@ -883,6 +919,18 @@ impl Liquidator {
                     .helius_sender
                     .as_ref()
                     .map(|sender| HeliusSender::new(sender.url.clone(), &sender.api_key)),
+                gbx: if config.gbx_enabled {
+                    Some(JitoGrpc::gbx(
+                        config
+                            .gbx_grpc_url
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_GBX_URL.to_string()),
+                        Keypair::new(),
+                        config.rpc_url.clone(),
+                    )?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -1200,11 +1248,33 @@ impl Liquidator {
         };
 
         let mut changes = Changes::default();
+        self.settle_lazer_trust(&mut changes);
         self.process_geyser_update(first_update, &mut changes);
         while let Ok(update) = self.geyser_rx.try_recv() {
             self.process_geyser_update(update, &mut changes);
         }
         Ok(changes)
+    }
+
+    /// Rebuilds the cached Scope prices without Lazer prices whose signer's trust lapsed, and
+    /// retries a rebuild on a changed Lazer storage that failed.
+    fn settle_lazer_trust(&self, changes: &mut Changes) {
+        let scope = &self.cache.pyth_prices.scope;
+        // On wall time, as messages are judged on their own (Lazer's) and bundles before sending.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        if scope.drop_lapsed(now) {
+            info!("A Lazer signer's trust lapsed: Scope prices re-read");
+        }
+        if scope.trust_unsettled() {
+            let sources = scope.sources().iter().map(|s| s.prices).collect();
+            if self.rebuild_scope(sources, changes, false) {
+                scope.trust_settled();
+            }
+        }
     }
 
     fn process_geyser_update(&self, update: GeyserUpdate, changes: &mut Changes) {
@@ -1235,6 +1305,45 @@ impl Liquidator {
         }
     }
 
+    /// Rewrites eva's cached Scope `prices` accounts from the chain's, with the Lazer prices the
+    /// config as it stands takes, logging the entries priced from Lazer when `announce`d; whether
+    /// every one was.
+    fn rebuild_scope(&self, prices: Vec<Pubkey>, changes: &mut Changes, announce: bool) -> bool {
+        let scope = &self.cache.pyth_prices.scope;
+        let mut rebuilt = true;
+        for prices in prices {
+            // Once per config change, not on each retry.
+            if announce {
+                info!(
+                    "Scope entries of {prices} priced from Lazer: {:?}",
+                    scope
+                        .feeds()
+                        .iter()
+                        .filter(|feed| feed.scope.prices == prices)
+                        .map(|feed| (feed.entry, feed.lazer.feed_id))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let Some(chain) = scope.onchain(&prices) else {
+                continue;
+            };
+            let rebuild = || -> Result<Vec<Pubkey>> {
+                let clock = clock_manager::get_clock(&self.cache.clock)?;
+                let account = scope.with_newest(&prices, &chain, &clock).unwrap_or(chain);
+                self.cache.oracles.try_update(&prices, account)?;
+                self.cache.banks.get_banks_for_oracle(&prices)
+            };
+            match rebuild() {
+                Ok(banks) => changes.moved_banks.extend(banks),
+                Err(e) => {
+                    warn!("Can't re-read the Scope prices {prices}: {e}");
+                    rebuilt = false;
+                }
+            }
+        }
+        rebuilt
+    }
+
     fn handle_geyser_update(&self, update: GeyserUpdate, changes: &mut Changes) -> Result<()> {
         let GeyserUpdate {
             account_type,
@@ -1246,18 +1355,106 @@ impl Liquidator {
         debug!("Processing the {:?} {:?} update.", account_type, address);
 
         match account_type {
-            AccountType::Oracle | AccountType::HermesPrice => {
-                if matches!(account_type, AccountType::Oracle) {
-                    self.cache.pyth_prices.record_onchain(address, &account);
+            AccountType::Oracle | AccountType::HermesPrice | AccountType::LazerPrice => {
+                let account = match account_type {
+                    AccountType::Oracle => {
+                        // A Scope account replayed from before the one known changes nothing.
+                        if !self
+                            .cache
+                            .pyth_prices
+                            .record_onchain(address, &account, slot)
+                        {
+                            return Ok(());
+                        }
+                        account
+                    }
+                    // Priced from the chain copy, so a Lazer price no longer trusted is dropped.
+                    AccountType::LazerPrice => {
+                        match self.cache.pyth_prices.scope.onchain(&address) {
+                            Some(onchain) => onchain,
+                            None => return Ok(()),
+                        }
+                    }
+                    _ => account,
+                };
+                let mut banks = self.cache.banks.get_banks_for_oracle(&address)?;
+                // From the account as it arrived: the chain may date entries past eva's clock. A
+                // Lazer price's base is the chain's copy, which did so when it arrived.
+                if !matches!(account_type, AccountType::LazerPrice) {
+                    self.advance_clock_to_oracle(&address, &account, &banks);
                 }
-                let banks = self.cache.banks.get_banks_for_oracle(&address)?;
-                self.advance_clock_to_oracle(&address, &account, &banks);
+                // Lazer prices newer than a Scope account's entries are kept over them, on every
+                // update, so neither the chain nor Lazer rolls the other back.
+                let account = if is_scope_prices(&account) {
+                    // Without a clock to judge trust on, as the chain holds it.
+                    let account = match clock_manager::get_clock(&self.cache.clock) {
+                        Ok(clock) => self
+                            .cache
+                            .pyth_prices
+                            .scope
+                            .with_newest(&address, &account, &clock)
+                            .unwrap_or(account),
+                        Err(_) => account,
+                    };
+                    // A Lazer price moves only the banks on the entries it rewrote.
+                    let entries: Vec<Option<u16>> = match account_type {
+                        AccountType::LazerPrice => banks
+                            .iter()
+                            .map(|bank| self.cache.banks.get_scope_entry(bank))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let same = self.cache.oracles.read(&address, |cached| {
+                        if cached.data == account.data {
+                            return true;
+                        }
+                        if !entries.is_empty() {
+                            let mut entries = entries.iter();
+                            banks.retain(|_| {
+                                entries
+                                    .next()
+                                    .copied()
+                                    .flatten()
+                                    .is_none_or(|index| entry_differs(cached, &account, index))
+                            });
+                        }
+                        false
+                    });
+                    if same == Some(true) {
+                        // The chain may have caught up with eva's account: what a bundle meets
+                        // moved.
+                        if matches!(account_type, AccountType::Oracle) {
+                            changes.moved_banks.extend(banks);
+                        }
+                        return Ok(());
+                    }
+                    account
+                } else {
+                    account
+                };
                 // An older price than the one cached changes nothing to evaluate.
                 if !self.cache.oracles.try_update(&address, account)? {
                     return Ok(());
                 }
 
                 changes.moved_banks.extend(banks);
+            }
+            AccountType::ScopeConfig => {
+                let scope = &self.cache.pyth_prices.scope;
+                let changed = if address == LAZER_STORAGE {
+                    if !scope.update_lazer_storage(&account.data, slot) {
+                        return Ok(());
+                    }
+                    info!("The Lazer storage changed: Scope prices re-read");
+                    scope.sources().iter().map(|s| s.prices).collect()
+                } else {
+                    scope.update_mappings(&address, &account.data, slot)
+                };
+                let rebuilt = self.rebuild_scope(changed, changes, true);
+                // Until every account is rebuilt, each evaluation checks its signers' trust.
+                if address == LAZER_STORAGE && rebuilt {
+                    scope.trust_settled();
+                }
             }
             AccountType::Marginfi => {
                 let mut data = account.data.as_slice();
@@ -1286,6 +1483,15 @@ impl Liquidator {
                 // Only the share values move on most updates, which the health watch measures; a
                 // new weight, limit or oracle can change any holder's health.
                 if reconfigured {
+                    // Sources are read at startup; until a restart this one is priced on the chain's.
+                    if let Some((prices, index)) = self.cache.banks.get_scope_source(&address) {
+                        if !self.cache.pyth_prices.scope.covers(&prices, index) {
+                            warn!(
+                                "Bank {address} reads Scope entry {index} of {prices}, which eva \
+                                 prices from Lazer only after a restart"
+                            );
+                        }
+                    }
                     self.add_accounts_for_bank(&address, &mut changes.accounts)?;
                 } else {
                     changes.moved_banks.insert(address);
@@ -1453,7 +1659,7 @@ fn attempt_liquidation(
             );
             info!("LIQUIDATION_QUEUE attempt_id={} account={} queue_delay_ms={} pending_ms={} asset_bank={} liab_bank={} estimated_repay_usd={:.4} estimated_profit_usd={:.4} expected_profit_usd={:.4} binding_cap={} push_feed_count={} sandwich_pair={}",
                 fresh.attempt_id, liquidatee, queued_at.elapsed().as_millis(), pending_since.elapsed().as_millis(), fresh.asset_bank,
-                fresh.liab_bank, fresh.estimated_repay_usd, fresh.profit.to_num::<f64>(), fresh.expected_profit().to_num::<f64>(), fresh.binding_cap, fresh.push.as_ref().map_or(0, |push| push.feeds.len()), sandwich);
+                fresh.liab_bank, fresh.estimated_repay_usd, fresh.profit.to_num::<f64>(), fresh.expected_profit().to_num::<f64>(), fresh.binding_cap, fresh.push.as_ref().map_or(0, PushedPrices::len), sandwich);
             queue.resized(&liquidatee, fresh.expected_profit());
             let mut attempt = activity.attempt(liquidatee);
             match executor.try_execute(strategy, &fresh) {
@@ -1944,9 +2150,56 @@ impl Evaluator {
                 liab_banks,
             )
         };
+        let health = |pricing: Pricing| -> Result<I80F48> {
+            let clock = program_clock(&clock, pricing);
+            let mut accounts = program_accounts(cache, &clock, banks_and_oracles, pricing)?;
+            let (assets, liabilities) = health_components(
+                account,
+                group,
+                &clock,
+                banks_and_oracles,
+                &mut accounts,
+                RequirementType::Maintenance,
+            )?;
+            Ok(assets - liabilities)
+        };
+        // The Scope entries the account reads, as cached when `search` is sized.
+        let scope_reads = cache.banks.get_scope_sources(banks_and_oracles);
+        let read_before = cached_entries(cache, &scope_reads);
         let search = size(Pricing::Newest)?;
+        // A Scope entry eva prices ahead of the chain may lag it by a crank's interval, so the
+        // chain may still find unhealthy an account the newest prices find well clear: possible
+        // only once an entry's chain price is as far from eva's as the account's margin, since
+        // every weighted asset and liability then moves by at most that share.
+        let scope_gap = || {
+            scope_reads
+                .iter()
+                .zip(&read_before)
+                .map(|((prices, index), read)| {
+                    let chain = cache.pyth_prices.scope.onchain_entry_bytes(prices, *index);
+                    match (chain, read) {
+                        (Some(chain), Some(read)) => price_gap(&chain, read),
+                        (None, None) => 0.0,
+                        _ => f64::INFINITY,
+                    }
+                })
+                .fold(0.0, f64::max)
+        };
+        let scope_ahead = || {
+            scope_reads
+                .iter()
+                .zip(&read_before)
+                .any(|((prices, index), read)| {
+                    cache.pyth_prices.scope.onchain_entry_bytes(prices, *index) != *read
+                })
+        };
         let near_threshold = match &search {
-            PairSearch::Healthy(margin) => *margin < CHAIN_CHECK_MARGIN,
+            PairSearch::Healthy(margin) => {
+                *margin < CHAIN_CHECK_MARGIN
+                    // Less the margin the chain's Pyth feeds may lag eva's by, as checked below it.
+                    || scope_gap() >= *margin - CHAIN_CHECK_MARGIN
+                        && health(Pricing::Chain).is_ok_and(|health| health < I80F48::ZERO)
+            }
             PairSearch::Sized(_) => true,
             PairSearch::None => false,
         };
@@ -1976,15 +2229,60 @@ impl Evaluator {
                 ));
             }
         }
-        let mut behind: Vec<(Pubkey, [u8; 32])> = Vec::new();
-        for oracle in banks_and_oracles {
-            if let Some(feed_id) = pushable_feed(cache, oracle) {
-                if !behind.iter().any(|(_, known)| *known == feed_id) {
-                    behind.push((*oracle, feed_id));
+        let mut behind: Vec<PushFeed> = Vec::new();
+        for key in banks_and_oracles {
+            if let Some(feed_id) = pushable_feed(cache, key) {
+                let known = |feed: &PushFeed| matches!(feed, PushFeed::Pyth { feed_id: id, .. } if *id == feed_id);
+                if !behind.iter().any(known) {
+                    behind.push(PushFeed::Pyth {
+                        oracle: *key,
+                        feed_id,
+                    });
+                }
+            }
+            if let Some(entry) = pushable_scope_entry(cache, key, &clock) {
+                if !behind.contains(&entry) {
+                    behind.push(entry);
                 }
             }
         }
         if behind.is_empty() {
+            // What's sent is sized on the chain's prices at the landing clock; so is a healthy
+            // account when eva's Scope prices may be ones no bundle posts (a Lazer update its entry
+            // refuses, or one cached while `search` was sized).
+            // A sizing not worth taking stays about one on the chain's same prices at a later clock
+            // (only the pending liability premium grows).
+            let resize = matches!(&search, PairSearch::Sized(sizing) if sizing.amounts.is_liquidatable())
+                || cached_entries(cache, &scope_reads) != read_before
+                || scope_ahead();
+            let search = if resize {
+                match size(Pricing::Chain) {
+                    // Watched against eva's prices, so by the margin on those, if any.
+                    Ok(PairSearch::Healthy(_)) => match search {
+                        PairSearch::Healthy(margin) => PairSearch::Healthy(margin),
+                        _ => PairSearch::Healthy(0.0),
+                    },
+                    Ok(on_chain) => on_chain,
+                    // A price the program would refuse by landing, with nothing newer to push.
+                    Err(e) => {
+                        debug!(
+                            "Account {}: can't price it on the chain's prices ({e}), nothing to \
+                             push",
+                            account.address
+                        );
+                        trace.outcome = "chain_current_unpriceable";
+                        // Still watched, or tagged, as eva's prices find it.
+                        return Ok(match search {
+                            PairSearch::Sized(sizing) if sizing.amounts.is_liquidatable() => {
+                                PairSearch::None
+                            }
+                            search => search,
+                        });
+                    }
+                }
+            } else {
+                search
+            };
             trace.outcome = match &search {
                 PairSearch::Sized(sizing) if sizing.amounts.is_liquidatable() => "chain_current",
                 PairSearch::Sized(_) => "chain_current_not_worth",
@@ -2020,67 +2318,126 @@ impl Evaluator {
             }
         }
 
-        let health = |pricing: Pricing| -> Result<I80F48> {
-            let mut accounts = program_accounts(cache, banks_and_oracles, pricing)?;
-            let (assets, liabilities) = health_components(
-                account,
-                group,
-                &clock,
-                banks_and_oracles,
-                &mut accounts,
-                RequirementType::Maintenance,
-            )?;
-            Ok(assets - liabilities)
-        };
         let on_chain = match health(Pricing::Chain) {
             Ok(health) => health,
-            // The chain's price is unusable as it stands (too old for the program, say): only
-            // pushing every feed can make this liquidation pass.
+            // The chain's price is unusable as it stands (one the program would refuse as too old
+            // by landing, say): pushed first are the feeds it can't be priced without, with those
+            // that lower its health the most, then every feed it's behind on, then the Scope or the
+            // Pyth feeds alone, taking the first push it's liquidatable behind.
             Err(e) => {
-                let push = self.pusher.as_ref().and_then(|pusher| {
-                    cache
-                        .pyth_prices
-                        .push_of(&behind)
-                        .filter(|push| pusher.check(push).is_ok())
-                });
-                debug!(
-                    "Account {}: can't price it on the chain's Pyth prices ({e}); {}",
-                    account.address,
-                    if push.is_some() {
-                        "pushing every feed"
-                    } else {
-                        "one bundle can't push every feed"
+                let Some(pusher) = self.pusher.as_ref() else {
+                    trace.outcome = "chain_unpriceable_no_pusher";
+                    return Ok(PairSearch::None);
+                };
+                let pushed_health = |feeds: &[PushFeed]| {
+                    let push = cache.pyth_prices.push_of(feeds, &clock)?;
+                    health(Pricing::Pushed(&push)).ok()
+                };
+                // Those whose push alone the others' doesn't stand in for.
+                let needed: Vec<PushFeed> = if behind.len() > 1 {
+                    behind
+                        .iter()
+                        .filter(|feed| {
+                            let others: Vec<PushFeed> =
+                                behind.iter().filter(|f| f != feed).copied().collect();
+                            // Without a push of the others (no VAA covers them), not known.
+                            cache
+                                .pyth_prices
+                                .push_of(&others, &clock)
+                                .is_some_and(|push| health(Pricing::Pushed(&push)).is_err())
+                        })
+                        .copied()
+                        .collect()
+                } else {
+                    behind.clone()
+                };
+                let targeted = (!needed.is_empty())
+                    .then(|| pushed_health(&needed))
+                    .flatten()
+                    .and_then(|base_health| {
+                        self.strongest_fitting_push(
+                            cache,
+                            &clock,
+                            &needed,
+                            base_health,
+                            &behind,
+                            |push| health(Pricing::Pushed(push)).ok(),
+                        )
+                    });
+                let mut candidates: Vec<(Option<PushedPrices>, &str)> = Vec::new();
+                let targeted_all = targeted
+                    .as_ref()
+                    .is_some_and(|push| push.len() == behind.len());
+                if let Some(push) = targeted {
+                    candidates.push((Some(push), "chain_unpriceable_push_needed"));
+                }
+                let (scope, pyth): (Vec<PushFeed>, Vec<PushFeed>) = behind
+                    .iter()
+                    .partition(|feed| matches!(feed, PushFeed::Scope { .. }));
+                let mut subsets = Vec::new();
+                if !targeted_all {
+                    subsets.push((behind.clone(), "chain_unpriceable_push_all"));
+                }
+                if !scope.is_empty() && !pyth.is_empty() {
+                    subsets.extend([
+                        (scope, "chain_unpriceable_push_part"),
+                        (pyth, "chain_unpriceable_push_part"),
+                    ]);
+                }
+                let mut fitting = 0;
+                // The first push it's liquidatable behind, else the first it sizes behind.
+                let mut sized: Option<(PushedPrices, Sizing, &str)> = None;
+                let pushes =
+                    candidates
+                        .into_iter()
+                        .chain(subsets.into_iter().map(|(feeds, label)| {
+                            (
+                                cache
+                                    .pyth_prices
+                                    .push_of(&feeds, &clock)
+                                    .filter(|push| pusher.check(push).is_ok()),
+                                label,
+                            )
+                        }));
+                for (push, label) in pushes {
+                    let Some(push) = push else {
+                        continue;
+                    };
+                    fitting += 1;
+                    if let Ok(PairSearch::Sized(sizing)) = size(Pricing::Pushed(&push)) {
+                        let liquidatable = sizing.amounts.is_liquidatable();
+                        if liquidatable || sized.is_none() {
+                            sized = Some((push, sizing, label));
+                        }
+                        if liquidatable {
+                            break;
+                        }
                     }
+                }
+                debug!(
+                    "Account {}: can't price it on the chain's prices ({e}); {fitting} fitting \
+                     push(es)",
+                    account.address,
                 );
-                let Some(push) = push else {
-                    trace.outcome = if !trace.enabled {
+                let Some((push, sizing, label)) = sized else {
+                    trace.outcome = if fitting > 0 {
+                        "chain_unpriceable_push_unsized"
+                    } else if !trace.enabled {
                         "chain_unpriceable_no_push"
-                    } else if self.pusher.is_none() {
-                        "chain_unpriceable_no_pusher"
-                    } else if cache.pyth_prices.push_of(&behind).is_none() {
+                    } else if cache.pyth_prices.push_of(&behind, &clock).is_none() {
                         "chain_unpriceable_no_signed_update"
                     } else {
                         "chain_unpriceable_push_too_big"
                     };
                     return Ok(PairSearch::None);
                 };
-                trace.push_feeds = push.feeds.len();
-                return Ok(
-                    match size(Pricing::Pushed(&push)).unwrap_or(PairSearch::None) {
-                        PairSearch::Sized(sizing) => {
-                            trace.outcome = "chain_unpriceable_push_all";
-                            trace.pushed_profit = DecisionTrace::profit(&sizing);
-                            PairSearch::Sized(Sizing {
-                                push: Some(push),
-                                ..sizing
-                            })
-                        }
-                        _ => {
-                            trace.outcome = "chain_unpriceable_push_unsized";
-                            PairSearch::None
-                        }
-                    },
-                );
+                trace.push_feeds = push.len();
+                trace.outcome = label;
+                trace.pushed_profit = DecisionTrace::profit(&sizing);
+                return Ok(PairSearch::Sized(Sizing {
+                    push: Some(push),
+                    ..sizing
+                }));
             }
         };
         trace.chain_health = Some(on_chain.to_num());
@@ -2095,10 +2452,10 @@ impl Evaluator {
             None
         };
         // Behind a push of the feeds that lower its health the most, as many as a bundle carries.
-        let push = self.strongest_fitting_push(cache, on_chain, &behind, |push| {
+        let push = self.strongest_fitting_push(cache, &clock, &[], on_chain, &behind, |push| {
             health(Pricing::Pushed(push)).ok()
         });
-        trace.push_feeds = push.as_ref().map_or(0, |push| push.feeds.len());
+        trace.push_feeds = push.as_ref().map_or(0, PushedPrices::len);
         let push_found = push.is_some();
         let pushed =
             push.and_then(
@@ -2153,7 +2510,7 @@ impl Evaluator {
                 } else if behind.iter().all(|feed| {
                     cache
                         .pyth_prices
-                        .push_of(std::slice::from_ref(feed))
+                        .push_of(std::slice::from_ref(feed), &clock)
                         .is_none()
                 }) {
                     "no_signed_update"
@@ -2169,38 +2526,46 @@ impl Evaluator {
         })
     }
 
-    /// The push of the `behind` feeds (oracle and feed id) whose price alone (`health_with`) lowers
-    /// the account's health below `on_chain` the most, as many as one bundle's push carries and one
-    /// VAA covers. `None` with bundles off, when nothing is pushed, or when no push lowers it.
+    /// The push of `base` and the `behind` feeds whose price added to it (`health_with`) lowers the
+    /// account's health below `base_health` the most, as many as one bundle's push carries and one
+    /// VAA covers. `None` with bundles off, when nothing is pushed, or when no push fits.
+    #[allow(clippy::too_many_arguments)]
     fn strongest_fitting_push(
         &self,
         cache: &Cache,
-        on_chain: I80F48,
-        behind: &[(Pubkey, [u8; 32])],
+        clock: &Clock,
+        base: &[PushFeed],
+        base_health: I80F48,
+        behind: &[PushFeed],
         health_with: impl Fn(&PushedPrices) -> Option<I80F48>,
     ) -> Option<PushedPrices> {
         let pusher = self.pusher.as_ref()?;
-        let singles = behind.iter().filter_map(|feed| {
-            let alone = cache.pyth_prices.push_of(std::slice::from_ref(feed))?;
-            health_with(&alone).map(|h| (h, feed.0))
-        });
-        let mut strongest = strongest_pushes(on_chain, singles);
-        // Dropping the weakest first.
-        while !strongest.is_empty() {
-            let feeds: Vec<(Pubkey, [u8; 32])> = strongest
-                .iter()
-                .filter_map(|oracle| behind.iter().find(|(known, _)| known == oracle).copied())
-                .collect();
+        let singles = behind
+            .iter()
+            .filter(|feed| !base.contains(feed))
+            .filter_map(|feed| {
+                let mut feeds = base.to_vec();
+                feeds.push(*feed);
+                let with = cache.pyth_prices.push_of(&feeds, clock)?;
+                health_with(&with).map(|h| (h, *feed))
+            });
+        let mut added = strongest_pushes(base_health, singles);
+        added.truncate(MAX_PUSHED_FEEDS.saturating_sub(base.len()));
+        // Dropping the weakest first; `base` always goes.
+        loop {
+            let feeds: Vec<PushFeed> = base.iter().chain(&added).copied().collect();
+            if feeds.is_empty() {
+                return None;
+            }
             if let Some(push) = cache
                 .pyth_prices
-                .push_of(&feeds)
+                .push_of(&feeds, clock)
                 .filter(|push| pusher.check(push).is_ok())
             {
                 return Some(push);
             }
-            strongest.pop();
+            added.pop()?;
         }
-        None
     }
 
     /// Sizes every pair on `accounts`, the bank and oracle accounts behind `banks_and_oracles`.
@@ -2216,7 +2581,8 @@ impl Evaluator {
         asset_banks: &[Pubkey],
         liab_banks: &[Pubkey],
     ) -> Result<PairSearch> {
-        let mut accounts = program_accounts(cache, banks_and_oracles, pricing)?;
+        let landing = program_clock(&clock, pricing);
+        let mut accounts = program_accounts(cache, &landing, banks_and_oracles, pricing)?;
         let mut bank_to_emode_config = HashMap::<Pubkey, EmodeConfig>::new();
         for pk in banks_and_oracles {
             if let Ok(wrapper) = cache.banks.try_get_bank(pk) {
@@ -2236,7 +2602,7 @@ impl Evaluator {
             &remaining_ais,
             RequirementType::Maintenance,
             &mut None,
-            HealthPriceMode::Client(clock.clone()),
+            HealthPriceMode::Client(landing.clone()),
             &mut None,
         )?;
 
@@ -2270,7 +2636,7 @@ impl Evaluator {
             &remaining_ais,
             RequirementType::Equity,
             &mut None,
-            HealthPriceMode::Client(clock.clone()),
+            HealthPriceMode::Client(landing.clone()),
             &mut None,
         )?;
 
@@ -2379,11 +2745,12 @@ impl Evaluator {
     ) -> Result<LiquidationAmounts> {
         let in_bad_debt = total_assets_equity < total_liabs_equity;
         // Valued and converted on the prices the program reads, like the health above.
+        let landing = program_clock(&clock, pricing);
         let asset_oracle_wrapper =
-            OracleWrapper::build_on(&self.cache, &clock, &asset_bank_wrapper.address, pricing)?;
+            OracleWrapper::build_on(&self.cache, &landing, &asset_bank_wrapper.address, pricing)?;
 
         let liab_oracle_wrapper =
-            OracleWrapper::build_on(&self.cache, &clock, &liab_bank_wrapper.address, pricing)?;
+            OracleWrapper::build_on(&self.cache, &landing, &liab_bank_wrapper.address, pricing)?;
 
         let asset_weight_maint: I80F48 = asset_bank_wrapper
             .bank
@@ -2913,7 +3280,7 @@ mod push_choice_tests {
                 .unwrap();
             cache
                 .pyth_prices
-                .record_onchain(address, &test_price_update_account(feed, 100, 1));
+                .record_onchain(address, &test_price_update_account(feed, 100, 1), 0);
             address
         };
         let (sol, eth) = (add([1; 32]), add([2; 32]));
@@ -2925,9 +3292,10 @@ mod push_choice_tests {
         };
         let oracles = [sol, eth];
 
-        let newest = program_accounts(&cache, &oracles, Pricing::Newest).unwrap();
+        let newest =
+            program_accounts(&cache, &Clock::default(), &oracles, Pricing::Newest).unwrap();
         assert_eq!(newest.iter().map(price).collect::<Vec<_>>(), vec![2, 2]);
-        let chain = program_accounts(&cache, &oracles, Pricing::Chain).unwrap();
+        let chain = program_accounts(&cache, &Clock::default(), &oracles, Pricing::Chain).unwrap();
         assert_eq!(chain.iter().map(price).collect::<Vec<_>>(), vec![1, 1]);
         // SOL at the price its push posts, which need not be the newest eva holds.
         let mut message =
@@ -2938,7 +3306,8 @@ mod push_choice_tests {
         message.publish_time = 105;
         let vaa = Arc::new(vec![1u8]);
         let push = PushedPrices {
-            vaa: Arc::clone(&vaa),
+            vaa: Some(Arc::clone(&vaa)),
+            scope: Vec::new(),
             feeds: vec![(
                 sol,
                 crate::cache::pyth_prices::SignedUpdate {
@@ -2951,7 +3320,8 @@ mod push_choice_tests {
                 },
             )],
         };
-        let sol_pushed = program_accounts(&cache, &oracles, Pricing::Pushed(&push)).unwrap();
+        let sol_pushed =
+            program_accounts(&cache, &Clock::default(), &oracles, Pricing::Pushed(&push)).unwrap();
         assert_eq!(sol_pushed.iter().map(price).collect::<Vec<_>>(), vec![3, 1]);
     }
 }

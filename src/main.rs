@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stop_hook = Arc::clone(&stop);
     ctrlc::set_handler(move || {
         stop_hook.store(true, Ordering::SeqCst);
-        println!("Received stop signal");
+        log::info!("Received stop signal");
     })
     .expect("Error setting Ctrl-C handler");
 
@@ -134,6 +134,9 @@ fn init_logging() {
 
     #[cfg(feature = "pretty_logs")]
     {
+        if let Err(e) = take_stdout() {
+            eprintln!("Program logs stay on stdout: {e}");
+        }
         if let Some(file) = file {
             b.target(Target::Pipe(Box::new(Tee {
                 console: std::io::stderr(),
@@ -144,12 +147,16 @@ fn init_logging() {
     }
     #[cfg(not(feature = "pretty_logs"))]
     {
+        let console: Box<dyn std::io::Write + Send> = match take_stdout() {
+            Ok(copy) => Box::new(copy),
+            Err(e) => {
+                eprintln!("Program logs stay on stdout: {e}");
+                Box::new(std::io::stdout())
+            }
+        };
         match file {
-            Some(file) => b.target(Target::Pipe(Box::new(Tee {
-                console: std::io::stdout(),
-                file,
-            }))),
-            None => b.target(Target::Stdout),
+            Some(file) => b.target(Target::Pipe(Box::new(Tee { console, file }))),
+            None => b.target(Target::Pipe(Box::new(console))),
         };
         b.format(|buf, record| {
             use serde_json::json;
@@ -173,6 +180,21 @@ fn init_logging() {
     }
 }
 
+/// The marginfi code eva runs off chain logs through `msg!`, which off chain prints to stdout: a
+/// line per failed price check, millions a minute while an oracle is stale. Returns a copy of
+/// stdout for the log lines and points stdout itself at /dev/null; stdout is left as it was when
+/// that fails.
+fn take_stdout() -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let copy = std::io::stdout().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::options().write(true).open("/dev/null")?;
+    // SAFETY: only replaces what fd 1 refers to; `copy` keeps the original open.
+    if unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(copy.into())
+}
+
 /// Writes every log line to the console and to the log file.
 struct Tee<C: std::io::Write> {
     console: C,
@@ -194,8 +216,33 @@ impl<C: std::io::Write> std::io::Write for Tee<C> {
 
 #[cfg(test)]
 mod tests {
-    use super::Tee;
+    use super::{take_stdout, Tee};
     use std::io::Write;
+
+    /// Run in a child process, as it rewires the process's stdout.
+    #[test]
+    fn program_logs_are_dropped_and_log_lines_kept() {
+        const CHILD: &str = "EVA01_TAKE_STDOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut console = take_stdout().unwrap();
+            anchor_lang::prelude::msg!("program line");
+            writeln!(console, "log line").unwrap();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::program_logs_are_dropped_and_log_lines_kept",
+            ])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("log line"), "{stdout}");
+        assert!(!stdout.contains("program line"), "{stdout}");
+    }
 
     #[test]
     fn tee_writes_console_and_file() {

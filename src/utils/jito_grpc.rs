@@ -6,6 +6,10 @@
 //! One background task keeps the authenticated connection and the result stream, reconnecting
 //! with backoff. While it is down, [`JitoGrpc::send_bundle`] answers [`GrpcSend::NotSent`] and the
 //! bundle goes over JSON-RPC instead.
+//!
+//! Astralane's GBX speaks the same authentication and `SendBundle` ([`Relay::Gbx`]), with no
+//! result stream: its bundles go to the Bifrost and Titan builders, which build only for the
+//! leaders connected to GBX. [`JitoGrpc::gbx_window`] tells when one is about to lead.
 
 use std::{
     collections::HashMap,
@@ -36,10 +40,39 @@ use super::jito::InflightStatus;
 
 /// The block engine's global endpoint, which routes to the nearest region.
 pub const DEFAULT_GRPC_URL: &str = "https://mainnet.block-engine.jito.wtf";
+/// GBX's Frankfurt broadcaster. Plaintext: TLS fails on that port.
+pub const DEFAULT_GBX_URL: &str = "http://fra-gbx.astralane.io:5064";
+
+/// Which searcher API a client talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relay {
+    /// Jito's block engine: a result stream per session, cut after an hour.
+    Jito,
+    /// Astralane's GBX: `SendBundle` only, no result stream.
+    Gbx,
+}
+
+impl Relay {
+    fn name(self) -> &'static str {
+        match self {
+            Relay::Jito => "Jito gRPC",
+            Relay::Gbx => "GBX",
+        }
+    }
+
+    /// What bundles do while the session is down.
+    fn meanwhile(self) -> &'static str {
+        match self {
+            Relay::Jito => "sending over JSON-RPC",
+            Relay::Gbx => "bundles skip GBX",
+        }
+    }
+}
 
 const GENERATE_AUTH_CHALLENGE: &str = "/auth.AuthService/GenerateAuthChallenge";
 const GENERATE_AUTH_TOKENS: &str = "/auth.AuthService/GenerateAuthTokens";
 const SEND_BUNDLE: &str = "/searcher.SearcherService/SendBundle";
+const GET_CONNECTED_LEADERS: &str = "/searcher.SearcherService/GetConnectedLeaders";
 const SUBSCRIBE_BUNDLE_RESULTS: &str = "/searcher.SearcherService/SubscribeBundleResults";
 
 /// `auth.Role.SEARCHER`.
@@ -90,6 +123,17 @@ const RESULT_TTL: Duration = Duration::from_secs(120);
 const REJECTED_GRACE: Duration = Duration::from_secs(1);
 /// Old results are dropped at most this often.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// GBX's connected leaders and their slots for the epoch are re-read this often, and not trusted
+/// past the stale age (a new epoch, or reads failing).
+const LEADERS_REFRESH: Duration = Duration::from_secs(60);
+const LEADERS_STALE: Duration = Duration::from_secs(300);
+/// The processed slot is re-read this often and counted forward meanwhile; an anchor this old is
+/// not trusted.
+const SLOT_REFRESH: Duration = Duration::from_secs(5);
+const SLOT_STALE: Duration = Duration::from_secs(30);
+/// A slot's length, for counting slots forward from the anchor.
+const SLOT_DURATION: Duration = Duration::from_millis(400);
 
 /// Jito's protobuf messages (`mev-protos`), the fields eva uses.
 mod proto {
@@ -158,6 +202,20 @@ mod proto {
     }
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SubscribeBundleResultsRequest {}
+
+    /// GBX's `GetConnectedLeaders`: each connected validator's leader slots left in the epoch.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ConnectedLeadersRequest {}
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SlotList {
+        #[prost(uint64, repeated, tag = "1")]
+        pub slots: Vec<u64>,
+    }
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ConnectedLeadersResponse {
+        #[prost(map = "string, message", tag = "1")]
+        pub connected_validators: std::collections::HashMap<String, SlotList>,
+    }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct BundleResult {
@@ -333,6 +391,10 @@ struct Shared {
     /// The authenticated connection; `None` while connecting.
     session: Mutex<Option<Session>>,
     outcomes: Mutex<Outcomes>,
+    /// GBX's connected leaders' slots, sorted, and when they were read.
+    leaders: Mutex<Option<(Vec<u64>, Instant)>>,
+    /// The processed slot and when it was read.
+    slot: Mutex<Option<(u64, Instant)>>,
 }
 
 pub struct JitoGrpc {
@@ -378,17 +440,49 @@ impl JitoGrpc {
         grpc
     }
 
-    /// Connects in the background; sends answer [`GrpcSend::NoSession`] until it is up.
-    pub fn new(url: String, keypair: Keypair) -> Result<Self> {
+    /// Connects to `relay` in the background; sends answer [`GrpcSend::NoSession`] until it is up.
+    pub fn new(relay: Relay, url: String, keypair: Keypair) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("jito-grpc")
+            .thread_name(match relay {
+                Relay::Jito => "jito-grpc",
+                Relay::Gbx => "gbx-grpc",
+            })
             .enable_all()
             .build()?;
         let shared = Arc::new(Shared::default());
-        info!("Jito gRPC: connecting to {url} as {}", keypair.pubkey());
-        runtime.spawn(run(url, Arc::new(keypair), Arc::clone(&shared)));
+        info!(
+            "{}: connecting to {url} as {}",
+            relay.name(),
+            keypair.pubkey()
+        );
+        runtime.spawn(run(relay, url, Arc::new(keypair), Arc::clone(&shared)));
         Ok(Self { runtime, shared })
+    }
+
+    /// GBX: connects in the background, and tracks its connected leaders and the slot (read from
+    /// `rpc_url`) for [`Self::gbx_window`].
+    pub fn gbx(url: String, keypair: Keypair, rpc_url: String) -> Result<Self> {
+        let grpc = Self::new(Relay::Gbx, url, keypair)?;
+        grpc.runtime
+            .spawn(track_leaders(Arc::clone(&grpc.shared), rpc_url));
+        Ok(grpc)
+    }
+
+    /// How long a bundle sent to GBX now has to land: until the end of the next run of slots led
+    /// by a validator connected to GBX, when that run starts within `lead` slots (or is under
+    /// way). `None` when none does, or the session, the leaders or the slot aren't known.
+    pub fn gbx_window(&self, lead: u64) -> Option<Duration> {
+        if !self.is_up() {
+            return None;
+        }
+        let (anchor, read_at) = (*lock(&self.shared.slot))?;
+        let leaders = lock(&self.shared.leaders);
+        let (slots, fetched) = leaders.as_ref()?;
+        if read_at.elapsed() >= SLOT_STALE || fetched.elapsed() >= LEADERS_STALE {
+            return None;
+        }
+        leader_window(slots, now_slot(anchor, read_at.elapsed()), lead)
     }
 
     /// Sends `packets` (each a transaction's wire bytes, in order) as one bundle. Never waits for a
@@ -494,6 +588,82 @@ impl JitoGrpc {
         } else {
             failed_simulation.then_some(InflightStatus::Failed)
         })
+    }
+}
+
+/// The slot `elapsed` after `anchor` was read.
+fn now_slot(anchor: u64, elapsed: Duration) -> u64 {
+    anchor + (elapsed.as_millis() / SLOT_DURATION.as_millis()) as u64
+}
+
+/// From sorted `slots`, the time from `now` to the end of the next run of consecutive slots, when
+/// it starts within `lead` slots of `now` (or `now` is in it).
+fn leader_window(slots: &[u64], now: u64, lead: u64) -> Option<Duration> {
+    let first = slots.partition_point(|&slot| slot < now);
+    let start = *slots.get(first)?;
+    if start - now > lead {
+        return None;
+    }
+    let mut end = start;
+    for &slot in &slots[first + 1..] {
+        if slot != end + 1 {
+            break;
+        }
+        end = slot;
+    }
+    Some(SLOT_DURATION * u32::try_from(end - now + 1).ok()?)
+}
+
+/// Keeps GBX's connected leaders and the processed slot current, for good.
+async fn track_leaders(shared: Arc<Shared>, rpc_url: String) {
+    let rpc = solana_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
+        rpc_url,
+        solana_commitment_config::CommitmentConfig::processed(),
+    );
+    let mut leaders_read: Option<Instant> = None;
+    loop {
+        match tokio::time::timeout(SETUP_TIMEOUT, rpc.get_slot()).await {
+            Ok(Ok(slot)) => *lock(&shared.slot) = Some((slot, Instant::now())),
+            Ok(Err(e)) => debug!("GBX: reading the slot failed: {e}"),
+            Err(_) => debug!("GBX: reading the slot timed out"),
+        }
+        let session = lock(&shared.session).clone();
+        if let Some(session) =
+            session.filter(|_| leaders_read.is_none_or(|at| at.elapsed() >= LEADERS_REFRESH))
+        {
+            let read = tokio::time::timeout(
+                SETUP_TIMEOUT,
+                unary::<_, proto::ConnectedLeadersResponse>(
+                    &session.channel,
+                    GET_CONNECTED_LEADERS,
+                    proto::ConnectedLeadersRequest {},
+                    Some(&session.authorization),
+                ),
+            )
+            .await;
+            match read {
+                Ok(Ok(response)) => {
+                    let mut slots: Vec<u64> = response
+                        .connected_validators
+                        .into_values()
+                        .flat_map(|list| list.slots)
+                        .collect();
+                    slots.sort_unstable();
+                    slots.dedup();
+                    if leaders_read.is_none() {
+                        info!(
+                            "GBX: {} slots left in the epoch are led by validators connected to it",
+                            slots.len()
+                        );
+                    }
+                    *lock(&shared.leaders) = Some((slots, Instant::now()));
+                    leaders_read = Some(Instant::now());
+                }
+                Ok(Err(status)) => warn!("GBX: reading the connected leaders failed: {status}"),
+                Err(_) => warn!("GBX: reading the connected leaders timed out"),
+            }
+        }
+        tokio::time::sleep(SLOT_REFRESH).await;
     }
 }
 
@@ -663,11 +833,14 @@ fn renew_at(expires: Option<Instant>) -> tokio::time::Instant {
 
 /// Keeps a session up, for good. Each runs as a task of its own, so even a panic in one only
 /// starts the next. One nearing the block engine's hour is replaced by a new one, connected before
-/// it takes over.
-async fn run(url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
+/// it takes over; GBX has no stream to cut.
+async fn run(relay: Relay, url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
+    let rotates = relay == Relay::Jito;
+    let rotation = |after: Duration| rotates.then(|| tokio::time::Instant::now() + after);
     let start = || {
         let (ready, up) = oneshot::channel();
         let task = tokio::spawn(session(
+            relay,
             url.clone(),
             Arc::clone(&keypair),
             Arc::clone(&shared),
@@ -678,7 +851,7 @@ async fn run(url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
     let mut wait = RECONNECT_MIN;
     let (mut task, _) = start();
     let mut started = Instant::now();
-    let mut rotate_at = tokio::time::Instant::now() + ROTATE_AFTER;
+    let mut rotate_at = rotation(ROTATE_AFTER);
     loop {
         tokio::select! {
             ended = &mut task => {
@@ -692,16 +865,23 @@ async fn run(url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
                     wait = RECONNECT_MIN;
                 }
                 warn!(
-                    "Jito gRPC: {e:#}; sending over JSON-RPC, reconnecting in {}s",
+                    "{}: {e:#}; {}, reconnecting in {}s",
+                    relay.name(),
+                    relay.meanwhile(),
                     wait.as_secs()
                 );
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(RECONNECT_MAX);
                 (task, _) = start();
                 started = Instant::now();
-                rotate_at = tokio::time::Instant::now() + ROTATE_AFTER;
+                rotate_at = rotation(ROTATE_AFTER);
             }
-            _ = tokio::time::sleep_until(rotate_at) => {
+            _ = async {
+                match rotate_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let (next, up) = start();
                 // The new session is in place once it says so; until then the old one serves.
                 match tokio::time::timeout(SETUP_TIMEOUT * 2, up).await {
@@ -713,13 +893,13 @@ async fn run(url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
                         });
                         started = Instant::now();
                         wait = RECONNECT_MIN;
-                        rotate_at = tokio::time::Instant::now() + ROTATE_AFTER;
+                        rotate_at = rotation(ROTATE_AFTER);
                         info!("Jito gRPC: replaced the session ahead of the block engine's hourly cut");
                     }
                     _ => {
                         next.abort();
                         warn!("Jito gRPC: a replacement session couldn't connect; the current one serves");
-                        rotate_at = tokio::time::Instant::now() + ROTATE_RETRY;
+                        rotate_at = rotation(ROTATE_RETRY);
                     }
                 }
             }
@@ -727,16 +907,21 @@ async fn run(url: String, keypair: Arc<Keypair>, shared: Arc<Shared>) {
     }
 }
 
-/// Connects, authenticates and streams the bundle results until something fails, renewing the
-/// token before it expires (the open stream keeps going).
+/// Connects, authenticates and streams the bundle results (Jito's) until something fails, renewing
+/// the token before it expires (the open stream keeps going). TLS only for an `https` URL.
 async fn session(
+    relay: Relay,
     url: String,
     keypair: Arc<Keypair>,
     shared: Arc<Shared>,
     ready: oneshot::Sender<()>,
 ) -> Result<std::convert::Infallible> {
-    let endpoint = Endpoint::from_shared(url)?
-        .tls_config(ClientTlsConfig::new().with_native_roots())?
+    let tls = url.starts_with("https://");
+    let mut endpoint = Endpoint::from_shared(url)?;
+    if tls {
+        endpoint = endpoint.tls_config(ClientTlsConfig::new().with_native_roots())?;
+    }
+    let endpoint = endpoint
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(TCP_KEEPALIVE))
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -749,7 +934,10 @@ async fn session(
         .map_err(|e| anyhow!("can't connect: {e}"))?;
     let (authorization, expires, mut stream) = tokio::time::timeout(SETUP_TIMEOUT, async {
         let (authorization, expires) = authenticate(&channel, &keypair).await?;
-        let stream = subscribe(&channel, &authorization).await?;
+        let stream = match relay {
+            Relay::Jito => Some(subscribe(&channel, &authorization).await?),
+            Relay::Gbx => None,
+        };
         Ok::<_, anyhow::Error>((authorization, expires, stream))
     })
     .await
@@ -762,7 +950,8 @@ async fn session(
         failures: Arc::new(AtomicU32::new(0)),
     });
     info!(
-        "Jito gRPC: authenticated as {}; bundles go over gRPC",
+        "{}: authenticated as {}; bundles go over gRPC",
+        relay.name(),
         keypair.pubkey()
     );
     // Right after publishing, with no await between: on the runtime's one thread, a replacement
@@ -770,12 +959,17 @@ async fn session(
     let _ = ready.send(());
     // Renewed beside the stream, which is never left unread meanwhile.
     let _renewal = AbortOnDrop(tokio::spawn(renew(
+        relay,
         channel,
         Arc::clone(&keypair),
         Arc::clone(&shared),
         Arc::clone(&broken),
         expires,
     )));
+    let Some(stream) = stream.as_mut() else {
+        broken.notified().await;
+        return Err(anyhow!("sends failed"));
+    };
     loop {
         tokio::select! {
             result = stream.message() => match result {
@@ -801,6 +995,7 @@ impl Drop for AbortOnDrop {
 /// failed renewal is retried, the old token serving until it expires; a send it fails then ends
 /// the session.
 async fn renew(
+    relay: Relay,
     channel: Channel,
     keypair: Arc<Keypair>,
     shared: Arc<Shared>,
@@ -833,11 +1028,17 @@ async fn renew(
                 // the session starts over.
                 failures += 1;
                 if expires.map_or(failures >= RENEW_TRIES, |at| Instant::now() >= at) {
-                    warn!("Jito gRPC: renewing the token failed ({e:#}) and it has expired");
+                    warn!(
+                        "{}: renewing the token failed ({e:#}) and it has expired",
+                        relay.name()
+                    );
                     broken.notify_one();
                     return;
                 }
-                warn!("Jito gRPC: renewing the token failed ({e:#}); retrying");
+                warn!(
+                    "{}: renewing the token failed ({e:#}); retrying",
+                    relay.name()
+                );
                 at = tokio::time::Instant::now() + RENEW_RETRY;
             }
         }
@@ -1024,6 +1225,21 @@ mod tests {
             status(shared_with(vec![dropped(), processed]), "b"),
             Some(InflightStatus::Landed(Some(9)))
         );
+    }
+
+    #[test]
+    fn a_gbx_window_runs_to_the_end_of_a_leader_run_starting_soon() {
+        let slots = [10, 11, 12, 13, 50, 51, 52, 53];
+        let slot = |n: u32| SLOT_DURATION * n;
+        assert_eq!(
+            leader_window(&slots, 8, 3),
+            Some(slot(6)),
+            "starts in 2 slots"
+        );
+        assert_eq!(leader_window(&slots, 12, 3), Some(slot(2)), "under way");
+        assert_eq!(leader_window(&slots, 6, 3), None, "too far off");
+        assert_eq!(leader_window(&slots, 54, 3), None, "none left");
+        assert_eq!(now_slot(100, Duration::from_millis(1_250)), 103);
     }
 
     #[test]
@@ -1229,7 +1445,7 @@ mod tests {
 }
 
 /// Live: an unfunded throwaway payer's v1 bundle (a ~3 KB memo transaction and a tip) through
-/// gRPC, JSON-RPC and Sender; prints each answer and what the stream says. Nothing can land.
+/// gRPC, JSON-RPC, Sender and GBX; prints each answer and what the stream says. Nothing can land.
 /// `JITO_AUTH_KEYPAIR_PATH`, `HELIUS_SENDER_API_KEY`.
 #[cfg(test)]
 #[test]
@@ -1288,6 +1504,7 @@ fn a_large_v1_bundle_reaches_every_relay() {
     let path = std::env::var("JITO_AUTH_KEYPAIR_PATH").unwrap();
     let bytes: Vec<u8> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let grpc = JitoGrpc::new(
+        Relay::Jito,
         DEFAULT_GRPC_URL.to_string(),
         Keypair::try_from(bytes.as_slice()).unwrap(),
     )
@@ -1329,6 +1546,24 @@ fn a_large_v1_bundle_reaches_every_relay() {
     ];
     println!("Sender: {:?}", sender.send_bundle(&sender_bundle));
 
+    // GBX takes any keypair; the same bundle as the block engine's.
+    let gbx = JitoGrpc::gbx(
+        DEFAULT_GBX_URL.to_string(),
+        Keypair::new(),
+        "https://api.mainnet-beta.solana.com".to_string(),
+    )
+    .unwrap();
+    let up = Instant::now();
+    while gbx.gbx_window(u64::MAX / 2).is_none() && up.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!(
+        "GBX: next connected-leader run ends in {:?} (within 3 slots: {:?})",
+        gbx.gbx_window(u64::MAX / 2),
+        gbx.gbx_window(3)
+    );
+    println!("GBX: {:?}", gbx.send_bundle(wire(&jito_bundle(0))));
+
     if let GrpcSend::Accepted(id) = &answer {
         std::thread::sleep(Duration::from_secs(1));
         println!(
@@ -1358,6 +1593,7 @@ fn a_token_renews_live() {
     let bytes: Vec<u8> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let keypair = Arc::new(Keypair::try_from(bytes.as_slice()).unwrap());
     let grpc = JitoGrpc::new(
+        Relay::Jito,
         DEFAULT_GRPC_URL.to_string(),
         Keypair::try_from(bytes.as_slice()).unwrap(),
     )
@@ -1370,6 +1606,7 @@ fn a_token_renews_live() {
     let before = session.authorization.clone();
     let _renewal = grpc.runtime.block_on(async {
         AbortOnDrop(tokio::spawn(renew(
+            Relay::Jito,
             session.channel.clone(),
             keypair,
             Arc::clone(&grpc.shared),
