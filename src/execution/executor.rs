@@ -29,13 +29,14 @@ use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
 use log::{debug, info, warn};
 use solana_client::rpc_client::RpcClient;
+use solana_clock::Clock;
 use solana_message::Hash;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
 
 use crate::cache::{
-    pyth_prices::{price_update, PushedPrices},
+    pyth_prices::{price_update, PushFeed, PushedPrices},
     Cache,
 };
 use crate::transaction_limits::{MAX_BUNDLE_TXS, MAX_SENDER_BUNDLE_TXS};
@@ -248,6 +249,19 @@ pub fn pushable_feed(cache: &Cache, oracle: &Pubkey) -> Option<[u8; 32]> {
         .onchain(oracle)
         .is_some_and(|onchain| update.price_message.publish_time > onchain);
     (behind && price_feed_address(&feed_id) == *oracle).then_some(feed_id)
+}
+
+/// The Scope entry `bank` is priced from, when eva holds a newer Lazer price for it than the chain
+/// that Scope would take.
+pub fn pushable_scope_entry(cache: &Cache, bank: &Pubkey, clock: &Clock) -> Option<PushFeed> {
+    let (prices, entry) = cache.banks.get_scope_source(bank)?;
+    let scope = &cache.pyth_prices.scope;
+    let feed = scope.feed(&prices, entry)?;
+    scope.refresh(&feed, clock)?;
+    Some(PushFeed::Scope {
+        prices: feed.scope.prices,
+        entry: feed.entry,
+    })
 }
 
 /// Why the wallet-funded plan can't go first.
@@ -1101,6 +1115,36 @@ impl Executor {
                     ))
                     .into());
                 }
+                if let Some(refresh) = prices
+                    .scope
+                    .iter()
+                    .find(|refresh| self.cache.pyth_prices.scope.chain_moved_past(refresh))
+                {
+                    return Err(LostRace(format!(
+                        "the chain moved past the price of Scope entry {} of {} it was sized on",
+                        refresh.feed.entry, refresh.feed.scope.prices
+                    ))
+                    .into());
+                }
+                let now = solana_clock::Clock {
+                    unix_timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(i64::MAX, |since| since.as_secs() as i64),
+                    ..Default::default()
+                };
+                if let Some(refresh) = prices
+                    .scope
+                    .iter()
+                    .find(|refresh| !self.cache.pyth_prices.scope.still_posts(refresh, &now))
+                {
+                    // Frozen or remapped since, Scope would skip the refresh without failing; with
+                    // the treasury or the signer's trust changed, the Lazer program fails it.
+                    return Err(LostRace(format!(
+                        "Scope entry {} of {} is no longer refreshed as it was sized on",
+                        refresh.feed.entry, refresh.feed.scope.prices
+                    ))
+                    .into());
+                }
                 let carrying = if refresh.is_empty() {
                     None
                 } else {
@@ -1120,8 +1164,8 @@ impl Executor {
                     Err(e) => {
                         // Not held: the next evaluation sizes on what can be pushed then.
                         let e = PushFailure(format!(
-                            "can't push the {} Pyth feed(s) it needs: {e}",
-                            prices.feeds.len()
+                            "can't push the {} price(s) it needs: {e}",
+                            prices.len()
                         ));
                         return Err(e.into());
                     }
@@ -1130,7 +1174,7 @@ impl Executor {
         };
         if let Some(prices) = prices {
             info!(
-                "LIQUIDATION_PRICE_PUSH attempt_id={} account={} feed_ids={:?} publish_times={:?} push_tx_count={}",
+                "LIQUIDATION_PRICE_PUSH attempt_id={} account={} feed_ids={:?} publish_times={:?} scope_entries={:?} push_tx_count={}",
                 intent.attempt_id,
                 liquidatee,
                 prices
@@ -1142,6 +1186,11 @@ impl Executor {
                     .feeds
                     .iter()
                     .map(|(_, signed)| signed.publish_time())
+                    .collect::<Vec<_>>(),
+                prices
+                    .scope
+                    .iter()
+                    .map(|r| (r.feed.entry, r.update.feed_id, r.price.unix_timestamp))
                     .collect::<Vec<_>>(),
                 push.as_ref().map_or(0, |push| push.txs.len())
             );
@@ -1999,7 +2048,6 @@ impl Executor {
 mod tests {
     use super::*;
     use crate::cache::pyth_prices::test_price_update_account;
-    use solana_clock::Clock;
     use std::collections::HashSet;
 
     #[test]
@@ -2041,9 +2089,11 @@ mod tests {
                 .try_insert(address, test_price_update_account(feed, cached, 1))
                 .unwrap();
             if let Some(onchain) = onchain {
-                cache
-                    .pyth_prices
-                    .record_onchain(address, &test_price_update_account(feed, onchain, 1));
+                cache.pyth_prices.record_onchain(
+                    address,
+                    &test_price_update_account(feed, onchain, 1),
+                    0,
+                );
             }
             address
         };

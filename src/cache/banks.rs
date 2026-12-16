@@ -132,6 +132,59 @@ impl BanksCache {
             .collect()
     }
 
+    /// The Scope entry `bank` is priced from, if it is.
+    pub fn get_scope_entry(&self, bank: &Pubkey) -> Option<u16> {
+        self.get_scope_source(bank).map(|(_, index)| index)
+    }
+
+    /// The Scope prices accounts and entries the banks among `keys` are priced from.
+    pub fn get_scope_sources(&self, keys: &[Pubkey]) -> Vec<(Pubkey, u16)> {
+        let inner = self.inner.read().expect("banks cache lock poisoned");
+        keys.iter()
+            .filter_map(|key| {
+                let config = &inner.banks.get(key)?.bank.config;
+                matches!(
+                    config.oracle_setup,
+                    OracleSetup::Scope | OracleSetup::ScopeKamino | OracleSetup::ScopeJuplend
+                )
+                .then_some((config.oracle_keys[0], config.scope_entry_index))
+            })
+            .collect()
+    }
+
+    /// The Scope prices account and entry `bank` is priced from, if it is.
+    pub fn get_scope_source(&self, bank: &Pubkey) -> Option<(Pubkey, u16)> {
+        let inner = self.inner.read().expect("banks cache lock poisoned");
+        let config = &inner.banks.get(bank)?.bank.config;
+        matches!(
+            config.oracle_setup,
+            OracleSetup::Scope | OracleSetup::ScopeKamino | OracleSetup::ScopeJuplend
+        )
+        .then_some((config.oracle_keys[0], config.scope_entry_index))
+    }
+
+    /// `(oracle_keys[0], scope_entry_index)` of every bank priced from a Scope entry.
+    pub fn get_scope_entries(&self) -> HashSet<(Pubkey, u16)> {
+        self.inner
+            .read()
+            .expect("banks cache lock poisoned")
+            .banks
+            .values()
+            .filter(|bank| {
+                matches!(
+                    bank.bank.config.oracle_setup,
+                    OracleSetup::Scope | OracleSetup::ScopeKamino | OracleSetup::ScopeJuplend
+                )
+            })
+            .map(|bank| {
+                (
+                    bank.bank.config.oracle_keys[0],
+                    bank.bank.config.scope_entry_index,
+                )
+            })
+            .collect()
+    }
+
     pub fn get_kamino_reserves(&self) -> HashSet<Pubkey> {
         self.inner
             .read()

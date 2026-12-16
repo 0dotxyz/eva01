@@ -46,6 +46,12 @@ pub enum AccountType {
     /// A Pyth price update built from Hermes, newer than the chain's: priced with like an oracle
     /// update, but not what the chain holds.
     HermesPrice,
+    /// A Pyth Lazer update for the Scope prices account at the address, kept in `ScopePrices`:
+    /// the cached account is written with it. The update carries no account.
+    LazerPrice,
+    /// A Scope mappings account, or the Lazer program's storage: which Scope entries eva refreshes
+    /// from Lazer, and the treasury a refresh pays.
+    ScopeConfig,
     Marginfi,
     Bank,
     Token,

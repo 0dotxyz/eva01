@@ -5,7 +5,8 @@
 //! holds it, so the price account each feed has on chain is kept here: eva evaluates an account on
 //! both, to know before building anything whether a liquidation needs a push. The last few signed
 //! updates behind each streamed price are kept too, so a push is built from them, with no request
-//! to Hermes.
+//! to Hermes. Scope entries priced from Pyth Lazer are kept the same way (`ScopePrices`), and a
+//! push refreshes them too.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -16,7 +17,10 @@ use anchor_lang::{AccountDeserialize, AccountSerialize};
 use pyth_solana_receiver_sdk::price_update::{PriceFeedMessage, PriceUpdateV2};
 use pythnet_sdk::wire::v1::MerklePriceUpdate;
 use solana_account::Account;
+use solana_clock::Clock;
 use solana_pubkey::Pubkey;
+
+use super::scope_prices::{date_by, is_scope_prices, ReadAt, ScopePrices, ScopeRefresh};
 
 /// The Pyth price update an account holds, if it is a receiver-owned `PriceUpdateV2`.
 pub fn price_update(account: &Account) -> Option<PriceUpdateV2> {
@@ -42,16 +46,31 @@ impl SignedUpdate {
     }
 }
 
-/// What one push posts: one VAA and, per oracle, the feed's update under it. A liquidation behind
-/// the push is sized on exactly these prices.
+/// A price eva can post ahead of a liquidation: a sponsored Pyth feed (its oracle and feed id), or
+/// a Lazer-priced Scope entry (its prices account and index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushFeed {
+    Pyth { oracle: Pubkey, feed_id: [u8; 32] },
+    Scope { prices: Pubkey, entry: u16 },
+}
+
+/// What one push posts: one VAA and, per oracle, the feed's update under it, and the Scope entries
+/// it refreshes. A liquidation behind the push is sized on exactly these prices.
 #[derive(Clone)]
 pub struct PushedPrices {
-    pub vaa: Arc<Vec<u8>>,
+    /// The VAA the Pyth feeds' updates are under; `None` when only Scope entries are refreshed.
+    pub vaa: Option<Arc<Vec<u8>>>,
     /// The oracles pushed and their updates, in push order.
     pub feeds: Vec<(Pubkey, SignedUpdate)>,
+    pub scope: Vec<ScopeRefresh>,
 }
 
 impl PushedPrices {
+    /// The prices it posts.
+    pub fn len(&self) -> usize {
+        self.feeds.len() + self.scope.len()
+    }
+
     /// The account the program reads at `oracle` once the push is posted: `cached` carrying the
     /// pushed price message. `None` when `oracle` isn't pushed.
     pub fn account(&self, oracle: &Pubkey, cached: &Account) -> Option<Account> {
@@ -80,16 +99,41 @@ pub enum Pricing<'a> {
 }
 
 impl Pricing<'_> {
-    /// `cached`, eva's account for `oracle`, as this pricing reads it.
-    pub fn account(&self, prices: &PythPrices, oracle: &Pubkey, cached: Account) -> Account {
-        match self {
-            Self::Newest => cached,
-            Self::Pushed(push) => match push.account(oracle, &cached) {
-                Some(pushed) => pushed,
-                None => prices.onchain_if_behind(oracle, &cached).unwrap_or(cached),
-            },
-            Self::Chain => prices.onchain_if_behind(oracle, &cached).unwrap_or(cached),
+    /// eva's account for `oracle` (`cached` reads it, when needed) as this pricing reads it on
+    /// `clock`.
+    pub fn account(
+        &self,
+        prices: &PythPrices,
+        oracle: &Pubkey,
+        cached: impl FnOnce() -> anyhow::Result<Account>,
+        clock: &Clock,
+    ) -> anyhow::Result<Account> {
+        // Only a Scope prices account has one of these, built from the chain's copy.
+        let scope = &prices.scope;
+        let mut account = match self {
+            Self::Newest => scope.rebuilt_if_lapsed(oracle, clock),
+            Self::Pushed(push) => scope.refreshed(oracle, &push.scope),
+            Self::Chain => scope.onchain(oracle),
         }
+        .map_or_else(cached, Ok)?;
+        if is_scope_prices(&account) {
+            // Written on a later clock than this evaluation's, which marginfi would refuse as dated
+            // in the future; the chain's clock is never behind the entries it holds.
+            date_by(&mut account, clock.unix_timestamp);
+            return Ok(account);
+        }
+        Ok(match self {
+            Self::Newest => account,
+            Self::Pushed(push) => match push.account(oracle, &account) {
+                Some(pushed) => pushed,
+                None => prices
+                    .onchain_if_behind(oracle, &account)
+                    .unwrap_or(account),
+            },
+            Self::Chain => prices
+                .onchain_if_behind(oracle, &account)
+                .unwrap_or(account),
+        })
     }
 }
 
@@ -104,14 +148,21 @@ pub struct PythPrices {
     onchain: RwLock<HashMap<Pubkey, (i64, Account)>>,
     /// The last signed updates streamed for each feed id, oldest first.
     signed: RwLock<HashMap<[u8; 32], VecDeque<SignedUpdate>>>,
+    pub scope: ScopePrices,
 }
 
 impl PythPrices {
-    /// Records that the chain holds `account` for `oracle`, unless a newer one is known. Accounts
-    /// that are not Pyth price updates are ignored.
-    pub fn record_onchain(&self, oracle: Pubkey, account: &Account) {
+    /// Records that the chain holds `account` for `oracle` as read at `at`, unless a newer one is
+    /// known: a Pyth price update, or a Scope prices account. Other accounts are ignored. False
+    /// only for a Scope prices account read before the one known, which is stale.
+    pub fn record_onchain(&self, oracle: Pubkey, account: &Account, at: ReadAt) -> bool {
+        if is_scope_prices(account) {
+            return self.scope.record_onchain(oracle, account, at);
+        }
+        // No longer a Scope prices account (resized, say): its last copy isn't the chain's.
+        self.scope.forget_onchain(&oracle);
         let Some(update) = price_update(account) else {
-            return;
+            return true;
         };
         let publish_time = update.price_message.publish_time;
         let mut onchain = self.onchain.write().unwrap_or_else(|e| e.into_inner());
@@ -121,6 +172,7 @@ impl PythPrices {
         {
             onchain.insert(oracle, (publish_time, account.clone()));
         }
+        true
     }
 
     /// The publish time the chain holds for `oracle`, if known.
@@ -161,13 +213,31 @@ impl PythPrices {
         }
     }
 
-    /// The push of `feeds` (each an oracle and its feed id) at the newest prices one VAA carries for
-    /// all of them, each still ahead of the chain. `None` when no VAA covers them all.
-    pub fn push_of(&self, feeds: &[(Pubkey, [u8; 32])]) -> Option<PushedPrices> {
-        let ids: Vec<[u8; 32]> = feeds.iter().map(|(_, feed_id)| *feed_id).collect();
+    /// The push of `feeds`, each still ahead of the chain: the Pyth feeds at the newest prices one
+    /// VAA carries for all of them, the Scope entries at their newest Lazer prices. `None` when
+    /// no VAA covers the Pyth feeds, or a Scope entry has no refresh Scope would take.
+    pub fn push_of(&self, feeds: &[PushFeed], clock: &Clock) -> Option<PushedPrices> {
+        let mut pyth = Vec::new();
+        let mut scope = Vec::new();
+        for feed in feeds {
+            match *feed {
+                PushFeed::Pyth { oracle, feed_id } => pyth.push((oracle, feed_id)),
+                PushFeed::Scope { prices, entry } => {
+                    let feed = self.scope.feed(&prices, entry)?;
+                    scope.push(self.scope.refresh(&feed, clock)?);
+                }
+            }
+        }
+        if pyth.is_empty() {
+            return (!scope.is_empty()).then_some(PushedPrices {
+                vaa: None,
+                feeds: Vec::new(),
+                scope,
+            });
+        }
+        let ids: Vec<[u8; 32]> = pyth.iter().map(|(_, feed_id)| *feed_id).collect();
         let (vaa, updates) = self.signed_together(&ids, |feed_id, publish_time| {
-            feeds
-                .iter()
+            pyth.iter()
                 .find(|(_, id)| id == feed_id)
                 .is_some_and(|(oracle, _)| {
                     self.onchain(oracle)
@@ -175,12 +245,13 @@ impl PythPrices {
                 })
         })?;
         Some(PushedPrices {
-            vaa,
-            feeds: feeds
+            vaa: Some(vaa),
+            feeds: pyth
                 .iter()
                 .map(|(oracle, _)| *oracle)
                 .zip(updates)
                 .collect(),
+            scope,
         })
     }
 
@@ -266,10 +337,10 @@ mod tests {
         let oracle = Pubkey::new_unique();
         let feed = [1u8; 32];
         assert_eq!(prices.onchain(&oracle), None);
-        prices.record_onchain(oracle, &test_price_update_account(feed, 100, 5));
-        prices.record_onchain(oracle, &test_price_update_account(feed, 90, 6));
+        prices.record_onchain(oracle, &test_price_update_account(feed, 100, 5), 0);
+        prices.record_onchain(oracle, &test_price_update_account(feed, 90, 6), 0);
         assert_eq!(prices.onchain(&oracle), Some(100));
-        prices.record_onchain(oracle, &test_price_update_account(feed, 110, 7));
+        prices.record_onchain(oracle, &test_price_update_account(feed, 110, 7), 0);
         assert_eq!(prices.onchain(&oracle), Some(110));
     }
 
@@ -279,7 +350,7 @@ mod tests {
         let oracle = Pubkey::new_unique();
         let feed = [1u8; 32];
         let chain = test_price_update_account(feed, 100, 5);
-        prices.record_onchain(oracle, &chain);
+        prices.record_onchain(oracle, &chain, 0);
 
         let ahead = test_price_update_account(feed, 101, 9);
         let behind = prices.onchain_if_behind(&oracle, &ahead).unwrap();
@@ -371,22 +442,29 @@ mod tests {
         let (sol, thin) = (Pubkey::new_unique(), Pubkey::new_unique());
         let (sol_id, thin_id) = ([1u8; 32], [2u8; 32]);
         let (k, k1) = (Arc::new(vec![1u8; 3]), Arc::new(vec![2u8; 3]));
-        prices.record_onchain(sol, &test_price_update_account(sol_id, 99, 1));
-        prices.record_onchain(thin, &test_price_update_account(thin_id, 99, 1));
+        prices.record_onchain(sol, &test_price_update_account(sol_id, 99, 1), 0);
+        prices.record_onchain(thin, &test_price_update_account(thin_id, 99, 1), 0);
         prices.record_signed(sol_id, signed(100, &k, 10));
         prices.record_signed(thin_id, signed(100, &k, 20));
         prices.record_signed(sol_id, signed(101, &k1, 11));
 
-        let push = prices.push_of(&[(sol, sol_id), (thin, thin_id)]).unwrap();
-        assert_eq!(push.vaa.as_slice(), k.as_slice());
+        let pyth = |oracle, feed_id| PushFeed::Pyth { oracle, feed_id };
+        let clock = Clock::default();
+        let both = [pyth(sol, sol_id), pyth(thin, thin_id)];
+        let push = prices.push_of(&both, &clock).unwrap();
+        assert_eq!(push.vaa.as_ref().unwrap().as_slice(), k.as_slice());
         let oracles: Vec<Pubkey> = push.feeds.iter().map(|(oracle, _)| *oracle).collect();
         assert_eq!(oracles, vec![sol, thin]);
         // SOL is read at its price under that VAA, not at its newest.
         let cached = test_price_update_account(sol_id, 101, 11);
         let read = |pricing: Pricing| {
-            price_update(&pricing.account(&prices, &sol, cached.clone()))
-                .unwrap()
-                .price_message
+            price_update(
+                &pricing
+                    .account(&prices, &sol, || Ok(cached.clone()), &Clock::default())
+                    .unwrap(),
+            )
+            .unwrap()
+            .price_message
         };
         let pushed = read(Pricing::Pushed(&push));
         assert_eq!((pushed.price, pushed.publish_time), (10, 100));
@@ -394,10 +472,10 @@ mod tests {
         assert_eq!(read(Pricing::Chain).price, 1);
 
         // An update the chain already holds isn't pushed.
-        prices.record_onchain(thin, &test_price_update_account(thin_id, 100, 20));
-        assert!(prices.push_of(&[(sol, sol_id), (thin, thin_id)]).is_none());
-        let alone = prices.push_of(&[(sol, sol_id)]).unwrap();
-        assert_eq!(alone.vaa.as_slice(), k1.as_slice());
+        prices.record_onchain(thin, &test_price_update_account(thin_id, 100, 20), 0);
+        assert!(prices.push_of(&both, &clock).is_none());
+        let alone = prices.push_of(&[pyth(sol, sol_id)], &clock).unwrap();
+        assert_eq!(alone.vaa.unwrap().as_slice(), k1.as_slice());
     }
 
     #[test]

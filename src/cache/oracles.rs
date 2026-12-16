@@ -42,6 +42,15 @@ impl OraclesCache {
         Ok(true)
     }
 
+    /// `read` of the account at `address`, without copying it.
+    pub fn read<T>(&self, address: &Pubkey, read: impl FnOnce(&Account) -> T) -> Option<T> {
+        self.accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(address)
+            .map(read)
+    }
+
     pub fn try_get_account(&self, address: &Pubkey) -> Result<Account> {
         self.accounts
             .read()

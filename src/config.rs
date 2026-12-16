@@ -155,7 +155,10 @@ impl Eva01Config {
         let pyth_hermes_url = std::env::var("PYTH_HERMES_URL")
             .unwrap_or_else(|_| crate::utils::pyth_cranker::DEFAULT_HERMES_URL.to_string());
 
-        let pyth_api_key = std::env::var("PYTH_API_KEY").ok();
+        let pyth_api_key = std::env::var("PYTH_API_KEY")
+            .ok()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
         let pyth_cranker_enabled =
             std::env::var("PYTH_CRANKER_ENABLED").is_ok_and(|value| value == "true");
 
@@ -239,7 +242,10 @@ fn share_from_env(env_var: &str, default: f64) -> f64 {
     share
 }
 
-fn derive_rpc_url(yellowstone_endpoint: &str, yellowstone_x_token: Option<&str>) -> String {
+pub(crate) fn derive_rpc_url(
+    yellowstone_endpoint: &str,
+    yellowstone_x_token: Option<&str>,
+) -> String {
     let endpoint = yellowstone_endpoint.trim_end_matches('/');
     match yellowstone_x_token
         .map(str::trim)

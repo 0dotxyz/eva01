@@ -7,7 +7,7 @@ use crate::{
     liquidator::Liquidator,
     utils::{
         hermes_stream::HermesStream, integration_account_fetcher::IntegrationAccountFetcher,
-        pyth_cranker::PythCranker,
+        lazer_stream::LazerStream, pyth_cranker::PythCranker, scope_config::ScopeConfigFetcher,
     },
     wrappers::liquidator_account::LiquidatorAccount,
 };
@@ -128,6 +128,23 @@ pub fn run_liquidator(config: Eva01Config, stop_liquidator: Arc<AtomicBool>) -> 
         None
     };
 
+    let lazer_stream = config.price_push_enabled.then(|| {
+        (
+            LazerStream::new(
+                &config,
+                cache.clone(),
+                geyser_tx.clone(),
+                stop_liquidator.clone(),
+            ),
+            ScopeConfigFetcher::new(
+                config.rpc_url.clone(),
+                cache.clone(),
+                geyser_tx.clone(),
+                stop_liquidator.clone(),
+            ),
+        )
+    });
+
     let geyser_service = GeyserService::new(
         config,
         accounts_to_track,
@@ -158,6 +175,21 @@ pub fn run_liquidator(config: Eva01Config, stop_liquidator: Arc<AtomicBool>) -> 
     }
     if let Some(hermes_stream) = hermes_stream {
         thread::spawn(move || hermes_stream.start());
+    }
+    if let Some((lazer_stream, scope_config)) = lazer_stream {
+        // Without them Scope entries are priced on the chain's, as without a Lazer key.
+        if let Err(e) = thread::Builder::new()
+            .name("scope-config".into())
+            .spawn(move || scope_config.start())
+        {
+            error!("Can't start the ScopeConfigFetcher: {e}");
+        }
+        if let Err(e) = thread::Builder::new()
+            .name("lazer".into())
+            .spawn(move || lazer_stream.start())
+        {
+            error!("Can't start the LazerStream: {e}");
+        }
     }
     thread::spawn(move || integration_fetcher.start());
 

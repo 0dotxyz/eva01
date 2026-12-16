@@ -5,7 +5,8 @@
 //! the feed holds it, so the price is posted in the same bundle, ahead of the liquidation: post
 //! the update's VAA to Wormhole, verify it, write each feed with `update_price_feed`, and close the
 //! VAA account to reclaim its rent. A push carries one VAA for every feed, the one the liquidation
-//! was sized on (`PushedPrices`). Nothing is fetched from Hermes on the way.
+//! was sized on (`PushedPrices`). Scope entries priced from Pyth Lazer are refreshed the same way,
+//! each from its signed Lazer message. Nothing is fetched on the way.
 
 use anyhow::{anyhow, Result};
 use log::debug;
@@ -34,6 +35,7 @@ use crate::utils::pyth_cranker::{
     close_encoded_vaa_ix, guardian_set_index, init_encoded_vaa_ix, price_feed_bump,
     update_price_feed_ix, verify_encoded_vaa_ix, write_encoded_vaa_ix, VAA_HEADER_SIZE,
 };
+use crate::utils::pyth_lazer;
 
 /// The push transactions a bundle has room for: the liquidation and the tip take two. Jito's tip
 /// goes after the liquidation; Sender's rides in a push transaction, which a Sender bundle keeps
@@ -65,6 +67,11 @@ const CU_UPDATE_FEED: u32 = 36_000;
 const CU_UPDATE_FEED_PER_BUMP: u32 = 2_000;
 const CU_CLOSE_VAA: u32 = 2_000; // (1,265)
 const CU_TRANSFER: u32 = 1_000; // (150)
+/// The Ed25519 precompile is charged no compute (its signature is charged the signature fee); a
+/// Scope Lazer refresh of one entry from a message with its companion feed measured ~33.4k, ~31.3k
+/// when not newer.
+const CU_ED25519: u32 = 0;
+const CU_LAZER_REFRESH: u32 = 42_000;
 /// Venue refreshes, measured on every Kamino reserve and obligation and JupLend lending state of
 /// a mainnet group (worst in parentheses) with about 30% over it. A reserve's cost grows ~5k per
 /// link of its Scope chain (1 link ~24k, 2 links 29,209), so a chain of four (Kamino's most) is
@@ -178,17 +185,16 @@ impl PythPusher {
         let mut txs = Vec::with_capacity(chunks.len());
         for (i, chunk) in chunks.iter().enumerate() {
             // The first transaction creates the VAA account, which signs for itself.
-            let signers: &[&Keypair] = if i == 0 {
-                &[&self.payer, &encoded_vaa]
-            } else {
-                &[&self.payer]
+            let signers: Vec<&Keypair> = match &encoded_vaa {
+                Some(vaa) if i == 0 => vec![&self.payer, vaa],
+                _ => vec![&self.payer],
             };
-            txs.push(self.sign(chunk, signers, blockhash, attempt)?);
+            txs.push(self.sign(chunk, &signers, blockhash, attempt)?);
         }
         debug!(
-            "PythPusher: {} transaction(s) push {} feed(s)",
+            "PythPusher: {} transaction(s) push {} price(s)",
             txs.len(),
-            push.feeds.len()
+            push.len()
         );
         Ok(PricePush {
             txs,
@@ -219,19 +225,22 @@ impl PythPusher {
     }
 
     /// The push's instructions split into the transactions that fit a bundle, and the VAA
-    /// account's keypair, which signs the first.
+    /// account's keypair, which signs the first, when Pyth feeds are pushed.
     fn layout(
         &self,
         push: &PushedPrices,
         trailing: &[Instruction],
         tip: Option<&Instruction>,
-    ) -> Result<(Vec<Vec<Budgeted>>, Keypair)> {
-        let encoded_vaa = Keypair::new();
+    ) -> Result<(Vec<Vec<Budgeted>>, Option<Keypair>)> {
+        let encoded_vaa = push.vaa.as_ref().map(|_| Keypair::new());
         // In order, so the first transaction creates the VAA account, and the refreshes read the
         // prices already written.
-        let mut ixs = self.instructions(push, &encoded_vaa.pubkey())?;
-        ixs.extend(refreshes(trailing));
-        let mut chunks = self.pack(&ixs)?;
+        let mut units = self.instructions(push, encoded_vaa.as_ref().map(|k| k.pubkey()))?;
+        units.extend(refreshes(trailing).into_iter().map(|ix| vec![ix]));
+        let mut chunks = self.pack(&units)?;
+        chunks
+            .iter_mut()
+            .for_each(|chunk| place_lazer_refreshes(chunk));
         if let Some(tip) = tip {
             let tip = (tip.clone(), CU_TRANSFER);
             let mut placed = false;
@@ -249,8 +258,8 @@ impl PythPusher {
         }
         if chunks.len() > MAX_PUSH_TXS {
             return Err(anyhow!(
-                "pushing {} feeds takes {} transactions (max {})",
-                push.feeds.len(),
+                "pushing {} prices takes {} transactions (max {})",
+                push.len(),
                 chunks.len(),
                 MAX_PUSH_TXS
             ));
@@ -258,21 +267,41 @@ impl PythPusher {
         Ok((chunks, encoded_vaa))
     }
 
-    /// The push's instructions, in order: create the VAA account at `vaa_account` and post the VAA,
-    /// verify it, update the feeds and close it.
-    fn instructions(&self, push: &PushedPrices, vaa_account: &Pubkey) -> Result<Vec<Budgeted>> {
-        let mut ixs = self.post_instructions(push, vaa_account)?;
-        ixs.extend(self.update_instructions(push, vaa_account)?);
-        Ok(ixs)
-    }
-
-    /// Create the VAA account at `vaa_account`, initialize it, and write the VAA in one go.
-    fn post_instructions(
+    /// The push's instructions in units a transaction can't split, in order: create the VAA account
+    /// at `vaa_account` and post the VAA, verify it, update the feeds and close it; then refresh
+    /// each Scope entry, its Ed25519 instruction ahead of it.
+    fn instructions(
         &self,
         push: &PushedPrices,
-        vaa_account: &Pubkey,
-    ) -> Result<Vec<Budgeted>> {
-        let vaa = push.vaa.as_slice();
+        vaa_account: Option<Pubkey>,
+    ) -> Result<Vec<Vec<Budgeted>>> {
+        let mut units = Vec::new();
+        if let (Some(vaa), Some(vaa_account)) = (&push.vaa, vaa_account) {
+            let mut ixs = self.post_instructions(vaa, &vaa_account)?;
+            ixs.extend(self.update_instructions(push, vaa, &vaa_account)?);
+            units.extend(ixs.into_iter().map(|ix| vec![ix]));
+        }
+        for refresh in &push.scope {
+            let [ed25519, ix] = pyth_lazer::refresh_instructions(
+                &self.payer.pubkey(),
+                &refresh.feed.scope,
+                &refresh.treasury,
+                refresh.feed.entry,
+                &refresh.update,
+            )?;
+            // Writing TWAPs too is unmeasured.
+            let cu = if refresh.feed.lazer.twap {
+                CU_REFRESH_UNKNOWN
+            } else {
+                CU_LAZER_REFRESH
+            };
+            units.push(vec![(ed25519, CU_ED25519), (ix, cu)]);
+        }
+        Ok(units)
+    }
+
+    /// Create the VAA account at `vaa_account`, initialize it, and write `vaa` in one go.
+    fn post_instructions(&self, vaa: &[u8], vaa_account: &Pubkey) -> Result<Vec<Budgeted>> {
         let payer = self.payer.pubkey();
         let wormhole = &self.wormhole_program_id;
         let vaa_account_size = VAA_HEADER_SIZE + vaa.len();
@@ -311,18 +340,14 @@ impl PythPusher {
     fn update_instructions(
         &self,
         push: &PushedPrices,
+        vaa: &[u8],
         vaa_account: &Pubkey,
     ) -> Result<Vec<Budgeted>> {
         let payer = self.payer.pubkey();
         let wormhole = &self.wormhole_program_id;
         let mut ixs = vec![(
-            verify_encoded_vaa_ix(
-                wormhole,
-                &payer,
-                vaa_account,
-                guardian_set_index(push.vaa.as_slice())?,
-            ),
-            verify_cu(push.vaa.as_slice()),
+            verify_encoded_vaa_ix(wormhole, &payer, vaa_account, guardian_set_index(vaa)?),
+            verify_cu(vaa),
         )];
         for (_, signed) in &push.feeds {
             ixs.push((
@@ -342,21 +367,27 @@ impl PythPusher {
         Ok(ixs)
     }
 
-    /// Splits `ixs`, in order, into as few transactions as fit.
-    fn pack(&self, ixs: &[Budgeted]) -> Result<Vec<Vec<Budgeted>>> {
+    /// Splits `units`, in order and each whole, into as few transactions as fit.
+    fn pack(&self, units: &[Vec<Budgeted>]) -> Result<Vec<Vec<Budgeted>>> {
         let mut chunks: Vec<Vec<Budgeted>> = Vec::new();
         let mut current: Vec<Budgeted> = Vec::new();
-        for ix in ixs {
-            current.push(ix.clone());
+        for unit in units {
+            let at = current.len();
+            current.extend(unit.iter().cloned());
             if !self.fits(&current)? {
-                current.pop();
+                current.truncate(at);
                 if current.is_empty() {
                     return Err(anyhow!(
                         "a price push instruction doesn't fit a transaction"
                     ));
                 }
                 chunks.push(std::mem::take(&mut current));
-                current.push(ix.clone());
+                current.extend(unit.iter().cloned());
+                if !self.fits(&current)? {
+                    return Err(anyhow!(
+                        "a price push instruction doesn't fit a transaction"
+                    ));
+                }
             }
         }
         if !current.is_empty() {
@@ -402,10 +433,29 @@ impl PythPusher {
     }
 }
 
+/// Points each Lazer refresh pair in `chunk` at its place in the transaction.
+fn place_lazer_refreshes(chunk: &mut [Budgeted]) {
+    let mut i = 0;
+    while i + 1 < chunk.len() {
+        if pyth_lazer::is_refresh_pair(&chunk[i].0, &chunk[i + 1].0) {
+            let (head, tail) = chunk.split_at_mut(i + 1);
+            pyth_lazer::place(&mut head[i].0, &mut tail[0].0, i as u16);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use solana_instruction::AccountMeta;
+
+    /// Each instruction a unit of its own.
+    fn singles(ixs: &[Budgeted]) -> Vec<Vec<Budgeted>> {
+        ixs.iter().map(|ix| vec![ix.clone()]).collect()
+    }
 
     #[test]
     fn a_push_is_packed_in_order_into_transactions_that_fit() {
@@ -432,7 +482,7 @@ mod tests {
         };
         // About the size of a VAA write: four to a transaction.
         let ixs: Vec<Budgeted> = (0..6u8).map(|i| ix(i, 900, CU_UPDATE_FEED)).collect();
-        let chunks = pusher.pack(&ixs).unwrap();
+        let chunks = pusher.pack(&singles(&ixs)).unwrap();
         assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 2]);
         let order: Vec<u8> = chunks.iter().flatten().map(|(ix, _)| ix.data[0]).collect();
         assert_eq!(order, (0..6).collect::<Vec<u8>>());
@@ -445,9 +495,9 @@ mod tests {
         }
         // Small, but too much compute for one.
         let heavy: Vec<Budgeted> = (0..3u8).map(|i| ix(i, 10, 700_000)).collect();
-        assert_eq!(pusher.pack(&heavy).unwrap().len(), 3);
+        assert_eq!(pusher.pack(&singles(&heavy)).unwrap().len(), 3);
         // More than any transaction holds.
-        assert!(pusher.pack(&[ix(0, MAX_TX_SIZE, 1)]).is_err());
+        assert!(pusher.pack(&[vec![ix(0, MAX_TX_SIZE, 1)]]).is_err());
         // Over the account limit together: split, not refused.
         let wide = |i: u8| {
             let ix = Instruction {
@@ -459,7 +509,77 @@ mod tests {
             };
             (ix, 1_000)
         };
-        assert_eq!(pusher.pack(&[wide(0), wide(1)]).unwrap().len(), 2);
+        assert_eq!(
+            pusher.pack(&[vec![wide(0)], vec![wide(1)]]).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn scope_refreshes_are_packed_whole_and_point_at_their_place() {
+        use crate::cache::scope_prices::{ScopeFeed, ScopeRefresh};
+        use crate::utils::pyth_lazer::{
+            test_support::{eth_message, ETH},
+            LazerUpdate, ScopeAccounts,
+        };
+        let pusher = PythPusher {
+            cache: Arc::new(Cache::new(
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                Arc::new(std::sync::Mutex::new(solana_clock::Clock::default())),
+                std::collections::HashSet::new(),
+            )),
+            wormhole_program_id: Pubkey::new_unique(),
+            rpc_client: RpcClient::new("http://127.0.0.1:1".to_string()),
+            payer: Keypair::new(),
+            cu_price_micro_lamports: 1_000,
+        };
+        let scope = ScopeAccounts {
+            prices: Pubkey::new_unique(),
+            mappings: Pubkey::new_unique(),
+            twaps: Pubkey::new_unique(),
+        };
+        let update = LazerUpdate::parse(eth_message(), 2).unwrap();
+        let refresh = |entry| ScopeRefresh {
+            feed: ScopeFeed {
+                scope,
+                entry,
+                lazer: ETH,
+            },
+            update: update.clone(),
+            price: bytemuck::Zeroable::zeroed(),
+            treasury: Pubkey::new_unique(),
+        };
+        let push = PushedPrices {
+            vaa: None,
+            feeds: Vec::new(),
+            scope: (0..20).map(refresh).collect(),
+        };
+        let trailing = Instruction {
+            program_id: Pubkey::new_unique(),
+            accounts: vec![AccountMeta::new(Pubkey::new_unique(), false)],
+            data: vec![0; 300],
+        };
+        let (chunks, vaa) = pusher.layout(&push, &[trailing], None).unwrap();
+        assert!(vaa.is_none(), "no VAA account to sign for");
+        assert!(chunks.len() > 1, "{} transaction(s)", chunks.len());
+        let mut refreshes = 0;
+        for chunk in &chunks {
+            for (i, (ix, _)) in chunk.iter().enumerate() {
+                if ix.program_id != marginfi_type_crate::pdas::SCOPE_PROGRAM_ID {
+                    continue;
+                }
+                refreshes += 1;
+                assert!(
+                    pyth_lazer::is_refresh_pair(&chunk[i - 1].0, ix),
+                    "its pair kept together"
+                );
+                let len = ix.data.len();
+                assert_eq!(usize::from(ix.data[len - 2]), i - 1);
+                assert_eq!(usize::from(chunk[i - 1].0.data[4]), i);
+            }
+        }
+        assert_eq!(refreshes, 20);
     }
 
     #[test]
@@ -599,8 +719,9 @@ mod tests {
         println!("VAA {} bytes", feeds[0].1.vaa.len());
         for n in 1..=feeds.len() {
             let push = PushedPrices {
-                vaa: Arc::clone(&feeds[0].1.vaa),
+                vaa: Some(Arc::clone(&feeds[0].1.vaa)),
                 feeds: feeds[..n].to_vec(),
+                scope: Vec::new(),
             };
             for tipped in [None, Some(&tip)] {
                 let (chunks, vaa) = pusher.layout(&push, &[], tipped).unwrap();
@@ -608,10 +729,9 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(i, chunk)| {
-                        let signers: Vec<&Keypair> = if i == 0 {
-                            vec![&pusher.payer, &vaa]
-                        } else {
-                            vec![&pusher.payer]
+                        let signers: Vec<&Keypair> = match &vaa {
+                            Some(vaa) if i == 0 => vec![&pusher.payer, vaa],
+                            _ => vec![&pusher.payer],
                         };
                         let tx = pusher.sign(chunk, &signers, Hash::new_unique(), 0).unwrap();
                         format!(
@@ -670,8 +790,9 @@ mod tests {
         };
         let tip = helius_sender::tip_instruction(&pusher.payer.pubkey(), MIN_TIP_LAMPORTS).unwrap();
         let push_of = |n: usize| PushedPrices {
-            vaa: Arc::clone(&feeds[0].1.vaa),
+            vaa: Some(Arc::clone(&feeds[0].1.vaa)),
             feeds: feeds[..n].to_vec(),
+            scope: Vec::new(),
         };
         for n in 1..=feeds.len() {
             let count = |tip| pusher.layout(&push_of(n), &[], tip).map(|(c, _)| c.len());
@@ -707,5 +828,158 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         panic!("not on chain after 30 s: {}", sigs[0]);
+    }
+
+    /// Simulates refreshing two live Scope entries (ETH 66, WIF 70) from Lazer's latest messages,
+    /// ETH twice, laid out as a push, paid by `SIM_PAYER` (unsigned, signatures unverified).
+    /// `PYTH_API_KEY`.
+    #[test]
+    #[ignore = "reads Pyth Lazer and the RPC"]
+    fn a_live_scope_refresh_simulates() {
+        use crate::cache::scope_prices::{ScopeFeed, ScopeRefresh};
+        use crate::utils::pyth_lazer::{LazerEntry, LazerUpdate, ScopeAccounts};
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use solana_message::VersionedMessage;
+        use solana_pubkey::pubkey;
+        let rpc_url = "https://api.mainnet-beta.solana.com";
+        let http = reqwest::blocking::Client::new();
+        let message = |feed: u32| -> Vec<u8> {
+            let resp: serde_json::Value = http
+                .post("https://pyth-lazer-0.dourolabs.app/v1/latest_price")
+                .bearer_auth(std::env::var("PYTH_API_KEY").unwrap())
+                .json(&serde_json::json!({
+                    "priceFeedIds": [feed, pyth_lazer::companion_feed(feed)],
+                    "properties": ["price", "bestBidPrice", "bestAskPrice", "exponent", "confidence", "feedUpdateTimestamp"],
+                    "formats": ["solana"],
+                    "channel": "fixed_rate@1000ms",
+                    "jsonBinaryEncoding": "base64",
+                    "parsed": false,
+                }))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            BASE64
+                .decode(resp["solana"]["data"].as_str().unwrap())
+                .unwrap()
+        };
+        let rpc = RpcClient::new(rpc_url.to_string());
+        let storage = rpc.get_account(&pyth_lazer::LAZER_STORAGE).unwrap();
+        let lazer = pyth_lazer::lazer_storage(&storage.data).unwrap();
+        println!("Lazer signers {:?}", lazer.signers);
+        let pusher = PythPusher {
+            cache: Arc::new(Cache::new(
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                Arc::new(std::sync::Mutex::new(solana_clock::Clock::default())),
+                std::collections::HashSet::new(),
+            )),
+            wormhole_program_id: Pubkey::new_unique(),
+            rpc_client: RpcClient::new(rpc_url.to_string()),
+            payer: Keypair::new(),
+            cu_price_micro_lamports: 0,
+        };
+        let scope = ScopeAccounts {
+            prices: pubkey!("AMjqm5S4QaAHWLv52jJiRpFNW1qo23F6ZM5ChCF5tYgc"),
+            mappings: pubkey!("CX3u7L7HbBknwDdkHmzkKiMex6oF35s5NjGNZFUFCxpH"),
+            twaps: pubkey!("8VDWC2Xotbfd4JaS14u1BpHRYmdZiwgqXCHD2smKSfq4"),
+        };
+        let refresh = |entry, feed_id| ScopeRefresh {
+            feed: ScopeFeed {
+                scope,
+                entry,
+                lazer: LazerEntry {
+                    feed_id,
+                    exponent: 0,
+                    spread_factor: 0,
+                    confidence_factor: 0,
+                    twap: false,
+                },
+            },
+            update: LazerUpdate::parse(message(feed_id), feed_id).unwrap(),
+            price: bytemuck::Zeroable::zeroed(),
+            treasury: lazer.treasury,
+        };
+        let eth = refresh(66, 2);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            lazer.trusts(&eth.update.signer, now),
+            "signed by a trusted key"
+        );
+        let push = PushedPrices {
+            vaa: None,
+            feeds: Vec::new(),
+            // ETH twice from one message: the second isn't newer, which Scope skips.
+            scope: vec![eth.clone(), refresh(70, 10), eth.clone()],
+        };
+        let (chunks, _) = pusher.layout(&push, &[], None).unwrap();
+        assert_eq!(chunks.len(), 1);
+        let payer: Pubkey = std::env::var("SIM_PAYER").unwrap().parse().unwrap();
+        let ixs: Vec<Instruction> = chunks[0]
+            .iter()
+            .map(|(ix, _)| {
+                let mut ix = ix.clone();
+                for meta in &mut ix.accounts {
+                    if meta.pubkey == pusher.payer.pubkey() {
+                        meta.pubkey = payer;
+                    }
+                }
+                ix
+            })
+            .collect();
+        let limit = cu_limit(&chunks[0], 0);
+        let message = v1_message(&payer, &ixs, Hash::default(), limit, 5_000).unwrap();
+        let tx = VersionedTransaction {
+            signatures: vec![
+                Default::default();
+                usize::from(message.header.num_required_signatures)
+            ],
+            message: VersionedMessage::V1(message),
+        };
+        let wire = crate::transaction_limits::wire_bytes(&tx).unwrap();
+        let resp: serde_json::Value = http
+            .post(rpc_url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "simulateTransaction",
+                "params": [BASE64.encode(&wire), {
+                    "encoding": "base64", "sigVerify": false,
+                    "replaceRecentBlockhash": true, "commitment": "processed",
+                    "accounts": {
+                        "encoding": "base64",
+                        "addresses": [
+                            scope.prices.to_string(),
+                            "SysvarC1ock11111111111111111111111111111111",
+                        ],
+                    },
+                }],
+            }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let value = &resp["result"]["value"];
+        println!("{} bytes, limit {limit} CU", wire.len());
+        println!("err {} units {}", value["err"], value["unitsConsumed"]);
+        if let Some(logs) = value["logs"].as_array() {
+            logs.iter().for_each(|line| println!("  {line}"));
+        } else {
+            println!("{resp}");
+        }
+        assert!(value["err"].is_null());
+        // marginfi refuses an entry dated after its clock: Scope must date the refresh by its own.
+        let post = |i: usize| BASE64.decode(value["accounts"][i]["data"][0].as_str().unwrap());
+        let (prices, clock) = (post(0).unwrap(), post(1).unwrap());
+        let clock: solana_clock::Clock = bincode::deserialize(&clock).unwrap();
+        let at = 40 + 56 * 66 + 24;
+        let dated = u64::from_le_bytes(prices[at..at + 8].try_into().unwrap());
+        let published = eth.update.feed_update_us.unwrap() / 1_000_000;
+        println!(
+            "entry 66 dated {dated}, Lazer published {published}, clock {}",
+            clock.unix_timestamp
+        );
+        assert!(dated <= u64::try_from(clock.unix_timestamp).unwrap());
     }
 }

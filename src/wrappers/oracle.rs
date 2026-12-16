@@ -198,8 +198,12 @@ impl OracleWrapper {
         let mut accounts = addresses
             .iter()
             .map(|address| {
-                let cached = cache.oracles.try_get_account(address)?;
-                Ok(pricing.account(&cache.pyth_prices, address, cached))
+                pricing.account(
+                    &cache.pyth_prices,
+                    address,
+                    || cache.oracles.try_get_account(address),
+                    clock,
+                )
             })
             .collect::<Result<Vec<Account>>>()?;
 
