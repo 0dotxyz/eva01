@@ -21,7 +21,7 @@ use crate::{
         self,
         helius_sender::HeliusSender,
         jito::{JitoClient, TipEstimator},
-        jito_grpc::{JitoGrpc, DEFAULT_GRPC_URL},
+        jito_grpc::{JitoGrpc, Relay, DEFAULT_GBX_URL, DEFAULT_GRPC_URL},
         log_genuine_error,
         pyth_lazer::LAZER_STORAGE,
         pyth_push::{PythPusher, MAX_PUSHED_FEEDS},
@@ -900,6 +900,7 @@ impl Liquidator {
                     config.bundle_api_key.clone(),
                     match &config.jito_auth_keypair {
                         Some(keypair) => Some(JitoGrpc::new(
+                            Relay::Jito,
                             config
                                 .jito_grpc_url
                                 .clone()
@@ -918,6 +919,18 @@ impl Liquidator {
                     .helius_sender
                     .as_ref()
                     .map(|sender| HeliusSender::new(sender.url.clone(), &sender.api_key)),
+                gbx: if config.gbx_enabled {
+                    Some(JitoGrpc::gbx(
+                        config
+                            .gbx_grpc_url
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_GBX_URL.to_string()),
+                        Keypair::new(),
+                        config.rpc_url.clone(),
+                    )?)
+                } else {
+                    None
+                },
             })
         } else {
             None

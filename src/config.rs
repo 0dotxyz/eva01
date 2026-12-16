@@ -66,6 +66,11 @@ pub struct Eva01Config {
     /// Helius Sender: bundles also go through it when `HELIUS_SENDER_API_KEY` (a Helius project
     /// key) is set.
     pub helius_sender: Option<HeliusSenderConfig>,
+    /// Bundles also go to Astralane's GBX, authenticated with a keypair made at startup (GBX takes
+    /// any); `GBX_ENABLED=false` turns it off.
+    pub gbx_enabled: bool,
+    /// GBX's gRPC endpoint (`GBX_GRPC_URL`); `None` uses Frankfurt's.
+    pub gbx_grpc_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +184,8 @@ impl Eva01Config {
             serde_json::from_str(&json).expect("Invalid JITO_AUTH_KEYPAIR JSON format")
         });
         let jito_grpc_url = non_empty("JITO_GRPC_URL");
+        let gbx_enabled = std::env::var("GBX_ENABLED").map_or(true, |v| v != "false");
+        let gbx_grpc_url = non_empty("GBX_GRPC_URL");
         let helius_sender = match (
             non_empty("HELIUS_SENDER_URL"),
             non_empty("HELIUS_SENDER_API_KEY"),
@@ -222,6 +229,8 @@ impl Eva01Config {
             jito_auth_keypair,
             jito_grpc_url,
             helius_sender,
+            gbx_enabled,
+            gbx_grpc_url,
         })
     }
 }

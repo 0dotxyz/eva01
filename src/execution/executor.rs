@@ -39,10 +39,11 @@ use crate::cache::{
     pyth_prices::{price_update, PushFeed, PushedPrices},
     Cache,
 };
-use crate::transaction_limits::{MAX_BUNDLE_TXS, MAX_SENDER_BUNDLE_TXS};
+use crate::transaction_limits::{wire_bytes, MAX_BUNDLE_TXS, MAX_SENDER_BUNDLE_TXS};
 use crate::utils::{
     helius_sender::{self, HeliusSender, SenderSend},
     jito::{BundleSend, InflightStatus, JitoClient, JitoSlot, TipEstimator},
+    jito_grpc::{GrpcSend, JitoGrpc},
     pyth_cranker::price_feed_address,
     pyth_push::{PricePush, PythPusher},
     quick_rpc::{QuickRpc, RpcRefused},
@@ -88,6 +89,13 @@ const SIGNATURE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// past this it counts as lost, unless the chain shows its liquidation processed. Kept short: the
 /// account can't go again until it is settled, and in a burst a new piece opens every second.
 const SENDER_LANDING_WINDOW: Duration = Duration::from_millis(1_000);
+/// GBX gets a bundle only when a leader connected to it leads within this many slots (or is
+/// leading): runs of such slots are ~37 slots apart (median; 18% of slots, measured), and a copy
+/// held for a later run would land long after the watch gave it up.
+const GBX_LEAD_SLOTS: u64 = 3;
+/// GBX reports nothing: its copy is watched until that leader's run ends, and this long more for
+/// the landing to show.
+const GBX_LANDING_MARGIN: Duration = Duration::from_secs(1);
 
 /// Whether the RPC simulates a transaction before forwarding it. Every transaction is checked
 /// exactly once: one eva already simulated skips it.
@@ -169,6 +177,10 @@ pub struct BundleLanding {
     /// Also sends each bundle whose tip meets its minimum, with the same liquidation, so at most
     /// one of the two lands.
     pub sender: Option<HeliusSender>,
+    /// Astralane's GBX: also takes the block engine's copy of a bundle, the same transactions, so
+    /// at most one copy lands and nothing is paid twice; only when a leader connected to it is
+    /// about to lead, as its builders build for no other.
+    pub gbx: Option<JitoGrpc>,
 }
 
 /// A transaction sent over RPC is re-sent this often until it confirms or its blockhash expires:
@@ -297,7 +309,7 @@ struct WatchFacts {
     /// Seen processed, or reported landed by the block engine.
     landing: bool,
     /// Every relay's copy is given up (the block engine's failed, unknown or not landed within
-    /// [`JITO_LANDING_WINDOW`]; Sender's window passed).
+    /// [`JITO_LANDING_WINDOW`]; Sender's and GBX's windows passed).
     relays_gave_up: bool,
     blockhash_valid: bool,
     /// This poll's status read failed.
@@ -356,6 +368,11 @@ fn recheck_keeps_waiting(found: Recheck, facts: WatchFacts) -> bool {
 enum Path {
     Jito,
     Sender,
+    /// GBX's copy: the block engine never had one.
+    Gbx,
+    /// The block engine's copy or GBX's, which are the same transactions: the block engine didn't
+    /// report its copy landed.
+    JitoOrGbx,
 }
 
 impl std::fmt::Display for Path {
@@ -363,6 +380,8 @@ impl std::fmt::Display for Path {
         f.write_str(match self {
             Path::Jito => "jito",
             Path::Sender => "sender",
+            Path::Gbx => "gbx",
+            Path::JitoOrGbx => "jito_or_gbx",
         })
     }
 }
@@ -391,6 +410,8 @@ struct InFlight<'a> {
     /// Sender took it, or may have: watched for [`SENDER_LANDING_WINDOW`] even without a
     /// Sender-only signature to tell its landing apart.
     sender_in_flight: bool,
+    /// GBX took it, or may have: watched for this long, to the end of its leader's run.
+    gbx_window: Option<Duration>,
 }
 
 /// What became of a bundle sent to the block engine and Helius Sender.
@@ -1309,8 +1330,16 @@ impl Executor {
         bundle.extend(refresh_tx);
         bundle.push(tx);
         let alone = bundle.len() == 1;
+        // Whether the block engine was skipped as down, decided once, for what a refusal means.
+        let jito_down = bundles.jito.is_down();
+        // GBX takes the block engine's copy, when one of its leaders is about to lead.
+        let gbx = bundles
+            .gbx
+            .as_ref()
+            .filter(|_| !jito_down)
+            .and_then(|gbx| Some((gbx, gbx.gbx_window(GBX_LEAD_SLOTS)?)));
         info!(
-            "LIQUIDATION_BUNDLE attempt_id={} account={} plan={} estimated_profit_usd={:.6} tip_lamports={} push_tx_count={} push_signatures={:?} sender={}",
+            "LIQUIDATION_BUNDLE attempt_id={} account={} plan={} estimated_profit_usd={:.6} tip_lamports={} push_tx_count={} push_signatures={:?} sender={} gbx={}",
             intent.attempt_id,
             liquidatee,
             kind,
@@ -1318,13 +1347,12 @@ impl Executor {
             tip,
             push.map_or(0, |push| push.txs.len()),
             push_signatures,
-            sender_bundle.is_some()
+            sender_bundle.is_some(),
+            gbx.is_some()
         );
 
         // The request slot is taken only now, everything built, so none is held while quoting.
         // With Sender taking the bundle too, it doesn't wait for one (unless Sender refuses).
-        // Whether the block engine was skipped as down, decided once, for what a refusal means.
-        let jito_down = bundles.jito.is_down();
         let slot = if jito_down {
             None
         } else if sender_bundle.is_some() {
@@ -1337,6 +1365,7 @@ impl Executor {
             bundles,
             &bundle,
             sender_bundle.as_ref(),
+            gbx,
             tip,
             slot,
             jito_down,
@@ -1351,7 +1380,7 @@ impl Executor {
             // Why is asked after the claim is released, below: it costs a simulation.
             Ok(BundleOutcome::NotLanded) => Err(LostRace(String::new()).into()),
             Ok(BundleOutcome::Refused) if jito_down => Err(NoRelay(format!(
-                "the bundle for {liquidatee} wasn't sent: the block engine is down and Sender didn't take it"
+                "the bundle for {liquidatee} wasn't sent: the block engine is down and neither Sender nor GBX took it"
             ))
             .into()),
             Ok(BundleOutcome::Refused) => {
@@ -1424,15 +1453,18 @@ impl Executor {
             .ok()
     }
 
-    /// Sends `bundle` to the block engine in `slot` with a Jito tip transaction appended, and
-    /// `sender_bundle` to Helius Sender, both at once. Both end in the same liquidation, so at
-    /// most one lands. Returns whether it landed.
+    /// Sends `bundle` to the block engine in `slot` with a Jito tip transaction appended, the same
+    /// to `gbx` (with how long its copy has to land) when the block engine gets it, and
+    /// `sender_bundle` to Helius Sender, all at once. All end in the same liquidation, so at most
+    /// one lands. Returns whether it landed.
+    #[allow(clippy::too_many_arguments)]
     fn send_bundle(
         &self,
         attempt_id: u64,
         bundles: &BundleLanding,
         bundle: &[VersionedTransaction],
         sender_bundle: Option<&SenderBundle>,
+        gbx: Option<(&JitoGrpc, Duration)>,
         tip: u64,
         slot: Option<JitoSlot<'_>>,
         jito_down: bool,
@@ -1467,16 +1499,30 @@ impl Executor {
             }
             _ => None,
         };
+        // Never alone: with the block engine's copy only.
+        let gbx_packets = match gbx.filter(|_| slot.is_some()) {
+            Some((gbx, _)) => Some((
+                gbx,
+                jito_txs
+                    .iter()
+                    .map(wire_bytes)
+                    .collect::<Result<Vec<_>>>()
+                    .map_err(built)?,
+            )),
+            None => None,
+        };
         if slot.is_none() && sender_txs.is_none() {
             warn!(
                 "LIQUIDATION_BUNDLE_REJECTED attempt_id={attempt_id} liquidation_signature={liquidation_sig} reason=no Jito request (down or no free slot) and no Sender bundle"
             );
             return Ok(BundleOutcome::Refused);
         }
-        let (jito_send, sender_send) = thread::scope(|scope| {
+        let (jito_send, sender_send, gbx_send) = thread::scope(|scope| {
             let sender_send = sender_txs
                 .as_ref()
                 .map(|(sender, txs)| scope.spawn(|| sender.send_bundle(txs)));
+            let gbx_send =
+                gbx_packets.map(|(gbx, packets)| scope.spawn(move || gbx.send_bundle(packets)));
             let jito_send = slot.map(|slot| slot.send_bundle(&jito_txs));
             (
                 jito_send,
@@ -1485,8 +1531,41 @@ impl Executor {
                         .join()
                         .unwrap_or_else(|_| SenderSend::Refused("send panicked".to_string()))
                 }),
+                gbx_send.map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| GrpcSend::NotSent("send panicked".to_string()))
+                }),
             )
         });
+        let gbx_id = match gbx_send {
+            Some(GrpcSend::Accepted(id)) => Some(id),
+            // It may have arrived: watched like an accepted one.
+            Some(GrpcSend::Uncertain(reason)) => {
+                warn!(
+                    "LIQUIDATION_GBX_UNCERTAIN attempt_id={attempt_id} liquidation_signature={liquidation_sig} reason={reason}"
+                );
+                Some("-".to_string())
+            }
+            Some(GrpcSend::Rejected(reason)) => {
+                warn!(
+                    "LIQUIDATION_GBX_REJECTED attempt_id={attempt_id} liquidation_signature={liquidation_sig} reason={reason}"
+                );
+                None
+            }
+            // Not sent: the rate limit, say, or no connection.
+            Some(GrpcSend::NotSent(reason)) => {
+                debug!("LIQUIDATION_GBX_NOT_SENT attempt_id={attempt_id} liquidation_signature={liquidation_sig} reason={reason}");
+                None
+            }
+            Some(GrpcSend::NoSession) => {
+                debug!("LIQUIDATION_GBX_NOT_SENT attempt_id={attempt_id} liquidation_signature={liquidation_sig} reason=no session");
+                None
+            }
+            None => None,
+        };
+        let gbx_window = gbx_id.as_ref().and(gbx).map(|(_, window)| window);
+        let gbx_in_flight = gbx_window.is_some();
 
         // Sender refused and no Jito request slot was free: wait for one after all.
         let sender_refused = matches!(sender_send, Some(SenderSend::Refused(_)));
@@ -1562,14 +1641,15 @@ impl Executor {
             &sender_send_kind,
             Some(SenderSendKind::Accepted | SenderSendKind::Uncertain)
         );
-        if jito_id.is_none() && !jito_uncertain && !sender_in_flight {
+        if jito_id.is_none() && !jito_uncertain && !sender_in_flight && !gbx_in_flight {
             return Ok(BundleOutcome::Refused);
         }
         info!(
-            "LIQUIDATION_BUNDLE_ACCEPTED attempt_id={} bundle_id={} sender={} liquidation_signature={} txs_before_liquidation={}",
+            "LIQUIDATION_BUNDLE_ACCEPTED attempt_id={} bundle_id={} sender={} gbx_bundle_id={} liquidation_signature={} txs_before_liquidation={}",
             attempt_id,
             jito_id.as_deref().unwrap_or("-"),
             sender_in_flight,
+            gbx_id.as_deref().unwrap_or("-"),
             liquidation_sig,
             bundle.len().saturating_sub(1)
         );
@@ -1582,6 +1662,7 @@ impl Executor {
             jito_uncertain,
             sender_tip,
             sender_in_flight,
+            gbx_window,
         };
         Ok(
             match self.landed_before_expiry(attempt_id, &liquidation_sig, &blockhash, in_flight)? {
@@ -1626,18 +1707,33 @@ impl Executor {
         let mut valid = true;
         let mut watched = vec![*sig];
         watched.extend(in_flight.sender_tip);
-        let landed = |slot: u64, via_sender: bool| {
-            let via = if via_sender { Path::Sender } else { Path::Jito };
+        let landed = |slot: u64, via: Path| {
             info!(
                 "LIQUIDATION_BUNDLE_LANDED attempt_id={attempt_id} liquidation_signature={sig} slot={slot} via={via} elapsed_ms={}",
                 started.elapsed().as_millis()
             );
             Some(slot)
         };
+        // Which copy landed: Sender's has a transaction of its own; the block engine's and GBX's are
+        // told apart only by the block engine's report.
+        let jito_had_it = in_flight.jito.is_some() || in_flight.jito_uncertain;
+        let via = |via_sender: bool, jito_reported: bool| {
+            if via_sender {
+                Path::Sender
+            } else if jito_reported || in_flight.gbx_window.is_none() {
+                Path::Jito
+            } else if !jito_had_it {
+                Path::Gbx
+            } else {
+                Path::JitoOrGbx
+            }
+        };
         loop {
             let (state, via_sender) = self.signature_states(&watched);
             match state {
-                SignatureState::Confirmed(slot) => return Ok(landed(slot, via_sender)),
+                SignatureState::Confirmed(slot) => {
+                    return Ok(landed(slot, via(via_sender, jito_landed.is_some())))
+                }
                 SignatureState::Reverted(reverted) => return Err(reverted),
                 SignatureState::Processed(slot) => {
                     let since = seen_processed.map_or_else(Instant::now, |(at, _)| at);
@@ -1689,6 +1785,9 @@ impl Executor {
             }
             let sender_lost =
                 !in_flight.sender_in_flight || started.elapsed() >= SENDER_LANDING_WINDOW;
+            let gbx_lost = in_flight
+                .gbx_window
+                .is_none_or(|window| started.elapsed() >= window + GBX_LANDING_MARGIN);
             // The blockhash is checked every few polls (it lives ~32 s), not before every one.
             polls += 1;
             if polls.is_multiple_of(BLOCKHASH_CHECK_EVERY) && started.elapsed() < WATCH_MAX_WAIT {
@@ -1702,13 +1801,14 @@ impl Executor {
             }
             let mut facts = WatchFacts {
                 landing: seen_processed.is_some() || jito_landed.is_some(),
-                relays_gave_up: jito_lost && sender_lost,
+                relays_gave_up: jito_lost && sender_lost && gbx_lost,
                 blockhash_valid: valid,
                 rpc_unreadable,
                 rpc_unreadable_long: unreadable_since
                     .is_some_and(|at| at.elapsed() >= UNREADABLE_WHEN_LOST),
                 only_jito_dead: jito_reported_dead
                     && !in_flight.sender_in_flight
+                    && in_flight.gbx_window.is_none()
                     && !in_flight.jito_uncertain,
                 // The fork of what the chain showed processed, or else of the slot the block
                 // engine reported it landed at.
@@ -1733,7 +1833,7 @@ impl Executor {
                 // It may have been confirmed in the meantime.
                 let found = match self.signature_states(&watched) {
                     (SignatureState::Confirmed(slot), via_sender) => {
-                        return Ok(landed(slot, via_sender))
+                        return Ok(landed(slot, via(via_sender, jito_landed.is_some())))
                     }
                     (SignatureState::Reverted(reverted), _) => return Err(reverted),
                     (SignatureState::Processed(slot), _) => {
@@ -1763,7 +1863,7 @@ impl Executor {
                 // stands.
                 if found == Recheck::Unreadable && !facts.fork_abandoned {
                     if let Some(Some(slot)) = jito_landed {
-                        return Ok(landed(slot, false));
+                        return Ok(landed(slot, Path::Jito));
                     }
                 }
                 warn!(
